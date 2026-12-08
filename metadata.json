@@ -1,0 +1,6 @@
+{
+  "name": "NEXIO AI",
+  "description": "NEXIO AI assistant foundation with animated brand intro, Light/Dark theme controller, secure user-managed Gemini API connection, and Free/Pro entitlement base.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

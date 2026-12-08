@@ -1,0 +1,11 @@
+<resources>
+    <string name="app_name">NEXIO AI</string>
+    <string name="assistant_name">NEXIO</string>
+    <string name="logo_content_description">NEXIO AI glowing circuit N brand emblem</string>
+    <string name="intro_skip">Skip</string>
+    <string name="intro_subtitle">Resilient Intelligence Core</string>
+    <string name="nav_home">Home</string>
+    <string name="nav_assistant">Voice &amp; 3D</string>
+    <string name="nav_automations">Tasks</string>
+    <string name="nav_settings">Settings</string>
+</resources>

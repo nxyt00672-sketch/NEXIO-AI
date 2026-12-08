@@ -1,0 +1,335 @@
+package com.example
+
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.navigation.NavGraph.Companion.findStartDestination
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
+import androidx.navigation.compose.rememberNavController
+import com.example.core.ai.ConnectionUiState
+import com.example.core.entitlement.EntitlementState
+import com.example.modules.automation.AutomationUiState
+import com.example.modules.character.CharacterState
+import com.example.modules.character.CharacterViewportMode
+import com.example.modules.character.FloatingCharacterOverlay
+import com.example.modules.chat.ChatUiState
+import com.example.modules.taskagent.TaskAgentUiState
+import com.example.modules.voice.VoiceUiState
+import com.example.ui.MainViewModel
+import com.example.ui.components.AnimatedBrandIntro
+import com.example.ui.components.NexioLogoEmblem
+import com.example.ui.navigation.NexioDestination
+import com.example.ui.navigation.NexioRoutes
+import com.example.ui.screens.AutomationsTasksScreen
+import com.example.ui.screens.HomeHubScreen
+import com.example.ui.screens.SettingsApiScreen
+import com.example.ui.screens.VoiceAssistantScreen
+import com.example.ui.theme.NexioTheme
+import com.example.ui.theme.ThemeMode
+
+class MainActivity : ComponentActivity() {
+
+    private val viewModel: MainViewModel by viewModels {
+        val app = application as NexioApplication
+        MainViewModel.Factory(
+            themeController = app.themeController,
+            connectionManager = app.connectionManager,
+            entitlementManager = app.entitlementManager,
+            chatModule = app.chatModule,
+            voiceModule = app.voiceModule,
+            characterModule = app.characterModule,
+            automationModule = app.automationModule,
+            taskAgentModule = app.taskAgentModule,
+        )
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        setContent {
+            val themeState by viewModel.themeState.collectAsStateWithLifecycle()
+            val connectionState by viewModel.connectionState.collectAsStateWithLifecycle()
+            val entitlementState by viewModel.entitlementState.collectAsStateWithLifecycle()
+            val chatState by viewModel.chatState.collectAsStateWithLifecycle()
+            val voiceState by viewModel.voiceState.collectAsStateWithLifecycle()
+            val characterState by viewModel.characterState.collectAsStateWithLifecycle()
+            val automationState by viewModel.automationState.collectAsStateWithLifecycle()
+            val taskAgentState by viewModel.taskAgentState.collectAsStateWithLifecycle()
+            val showBrandIntro by viewModel.showBrandIntro.collectAsStateWithLifecycle()
+
+            NexioTheme(
+                themeMode = themeState.mode,
+                forceDarkSystemBars = showBrandIntro,
+            ) {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    NexioNavigationShell(
+                        viewModel = viewModel,
+                        themeMode = themeState.mode,
+                        connectionState = connectionState,
+                        entitlementState = entitlementState,
+                        chatState = chatState,
+                        voiceState = voiceState,
+                        characterState = characterState,
+                        automationState = automationState,
+                        taskAgentState = taskAgentState,
+                    )
+
+                    AnimatedVisibility(
+                        visible = showBrandIntro,
+                        enter = fadeIn(),
+                        exit = fadeOut(),
+                    ) {
+                        AnimatedBrandIntro(
+                            onFinished = { viewModel.finishBrandIntro() },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun NexioNavigationShell(
+    viewModel: MainViewModel,
+    themeMode: ThemeMode,
+    connectionState: ConnectionUiState,
+    entitlementState: EntitlementState,
+    chatState: ChatUiState,
+    voiceState: VoiceUiState,
+    characterState: CharacterState,
+    automationState: AutomationUiState,
+    taskAgentState: TaskAgentUiState,
+) {
+    val navController = rememberNavController()
+    val backStackEntry by navController.currentBackStackEntryAsState()
+    val currentRoute = backStackEntry?.destination?.route ?: NexioRoutes.ROUTE_HOME_HUB
+
+    fun navigateTo(route: String) {
+        navController.navigate(route) {
+            popUpTo(navController.graph.findStartDestination().id) {
+                saveState = true
+            }
+            launchSingleTop = true
+            restoreState = true
+        }
+    }
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val useNavigationRail = maxWidth >= 600.dp
+
+        Scaffold(
+            modifier = Modifier.fillMaxSize(),
+            contentWindowInsets = WindowInsets.safeDrawing,
+            bottomBar = {
+                if (!useNavigationRail) {
+                    NavigationBar(
+                        windowInsets = WindowInsets.navigationBars,
+                        containerColor = MaterialTheme.colorScheme.surface,
+                    ) {
+                        NexioDestination.entries.forEach { destination ->
+                            val selected = currentRoute == destination.route
+                            NavigationBarItem(
+                                selected = selected,
+                                onClick = { navigateTo(destination.route) },
+                                modifier = Modifier.testTag(destination.testTag),
+                                icon = {
+                                    Icon(
+                                        imageVector = if (selected) {
+                                            destination.selectedIcon
+                                        } else {
+                                            destination.unselectedIcon
+                                        },
+                                        contentDescription = destination.label,
+                                    )
+                                },
+                                label = { Text(destination.label) },
+                            )
+                        }
+                    }
+                }
+            },
+        ) { innerPadding ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding),
+            ) {
+                Row(modifier = Modifier.fillMaxSize()) {
+                    if (useNavigationRail) {
+                        NavigationRail(
+                            modifier = Modifier.fillMaxHeight(),
+                            containerColor = MaterialTheme.colorScheme.surface,
+                            header = {
+                                NexioLogoEmblem(
+                                    size = 40.dp,
+                                    modifier = Modifier.padding(vertical = 12.dp),
+                                )
+                            },
+                        ) {
+                            Spacer(modifier = Modifier.weight(0.2f))
+                            NexioDestination.entries.forEach { destination ->
+                                val selected = currentRoute == destination.route
+                                NavigationRailItem(
+                                    selected = selected,
+                                    onClick = { navigateTo(destination.route) },
+                                    modifier = Modifier.testTag(destination.testTag),
+                                    icon = {
+                                        Icon(
+                                            imageVector = if (selected) {
+                                                destination.selectedIcon
+                                            } else {
+                                                destination.unselectedIcon
+                                            },
+                                            contentDescription = destination.label,
+                                        )
+                                    },
+                                    label = { Text(destination.label) },
+                                )
+                            }
+                            Spacer(modifier = Modifier.weight(1f))
+                        }
+                    }
+
+                    NavHost(
+                        navController = navController,
+                        startDestination = NexioRoutes.ROUTE_HOME_HUB,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        composable(NexioRoutes.ROUTE_HOME_HUB) {
+                            HomeHubScreen(
+                                connectionState = connectionState,
+                                entitlementState = entitlementState,
+                                chatState = chatState,
+                                themeMode = themeMode,
+                                onCycleTheme = { viewModel.cycleThemeMode() },
+                                onReplayIntro = { viewModel.replayBrandIntro() },
+                                onSelectLanguage = { viewModel.chatModule.setLanguageMode(it) },
+                                onSendMessage = { viewModel.chatModule.sendMessage(it) },
+                                onRetryMessage = { viewModel.chatModule.retryLastPrompt(it) },
+                                onClearChat = { viewModel.chatModule.clearConversation() },
+                                onClearChatModuleError = { viewModel.chatModule.clearModuleError() },
+                                onNavigate = { navigateTo(it) },
+                            )
+                        }
+                        composable(NexioRoutes.ROUTE_VOICE_ASSISTANT) {
+                            VoiceAssistantScreen(
+                                connectionState = connectionState,
+                                entitlementState = entitlementState,
+                                voiceState = voiceState,
+                                characterState = characterState,
+                                onUpdateMicPermission = { viewModel.voiceModule.updateMicPermission(it) },
+                                onToggleListening = { viewModel.voiceModule.toggleListening() },
+                                onSubmitTextVoicePrompt = { viewModel.voiceModule.submitVoicePrompt(it) },
+                                onSpeakReply = { viewModel.voiceModule.speakText(it) },
+                                onStopSpeaking = { viewModel.voiceModule.stopSpeaking() },
+                                onSelectVoiceLanguage = { viewModel.voiceModule.setLanguage(it) },
+                                onSetAutoSpeak = { viewModel.voiceModule.setAutoSpeakReplies(it) },
+                                onToggleWakeWord = { viewModel.voiceModule.toggleWakeWordPlaceholder(it) },
+                                onClearVoiceError = { viewModel.voiceModule.clearModuleError() },
+                                onSelectExpression = { viewModel.characterModule.setExpression(it) },
+                                onTriggerGesture = { viewModel.characterModule.triggerGesture(it) },
+                                onSelectViewportMode = { viewModel.characterModule.setViewportMode(it) },
+                                onPulseLipSync = { viewModel.characterModule.pulseSampleLipSync() },
+                                onClearCharacterError = { viewModel.characterModule.clearModuleError() },
+                                onOpenSettingsApi = { navigateTo(NexioRoutes.ROUTE_SETTINGS_API) },
+                            )
+                        }
+                        composable(NexioRoutes.ROUTE_AUTOMATIONS) {
+                            AutomationsTasksScreen(
+                                connectionState = connectionState,
+                                entitlementState = entitlementState,
+                                automationState = automationState,
+                                taskAgentState = taskAgentState,
+                                onRequestPhoneSlotConfirm = { viewModel.automationModule.requestPhoneSlotConfirmation(it) },
+                                onConfirmPhoneSlot = { id, ok -> viewModel.automationModule.confirmPhoneSlotPermission(id, ok) },
+                                onUpdateTranslationInput = { viewModel.automationModule.updateTranslationInput(it) },
+                                onSelectTranslationDirection = { viewModel.automationModule.setTranslationDirection(it) },
+                                onRunTranslation = { viewModel.automationModule.runTranslation() },
+                                onUpdateCodingPrompt = { viewModel.automationModule.updateCodingPrompt(it) },
+                                onRunCodingAssistant = { viewModel.automationModule.runCodingAssistant() },
+                                onRequestEcosystemConfirm = { viewModel.automationModule.requestEcosystemConfirmation(it) },
+                                onConfirmEcosystem = { platform, ok -> viewModel.automationModule.confirmEcosystemPreview(platform, ok) },
+                                onClearAutomationError = { viewModel.automationModule.clearModuleError() },
+                                onEnqueueTask = { viewModel.taskAgentModule.enqueueTask(it) },
+                                onApproveTaskPermission = { viewModel.taskAgentModule.approvePermission(it) },
+                                onPauseTask = { viewModel.taskAgentModule.pauseTask(it) },
+                                onResumeTask = { viewModel.taskAgentModule.resumeTask(it) },
+                                onStopTask = { viewModel.taskAgentModule.stopTask(it) },
+                                onRemoveTask = { viewModel.taskAgentModule.removeTask(it) },
+                                onClearTaskAgentError = { viewModel.taskAgentModule.clearModuleError() },
+                                onOpenSettingsApi = { navigateTo(NexioRoutes.ROUTE_SETTINGS_API) },
+                            )
+                        }
+                        composable(NexioRoutes.ROUTE_SETTINGS_API) {
+                            SettingsApiScreen(
+                                connectionState = connectionState,
+                                entitlementState = entitlementState,
+                                themeMode = themeMode,
+                                onSaveAndTestKey = { viewModel.saveAndTestApiKey(it) },
+                                onTestConnection = { viewModel.testConnection() },
+                                onClearKey = { viewModel.clearApiKey() },
+                                onSelectModel = { viewModel.selectModel(it) },
+                                onSelectThemeMode = { viewModel.setThemeMode(it) },
+                                onReplayIntro = { viewModel.replayBrandIntro() },
+                                onToggleProPreview = { viewModel.setProPreviewEnabled(it) },
+                            )
+                        }
+                    }
+                }
+
+                // Floating / Side-Docked Mini Avatar Overlay when minimized
+                if (characterState.isMiniOverlayVisible && currentRoute != NexioRoutes.ROUTE_VOICE_ASSISTANT) {
+                    val alignment = if (characterState.viewportMode == CharacterViewportMode.SIDE_DOCKED) {
+                        Alignment.CenterEnd
+                    } else {
+                        Alignment.TopEnd
+                    }
+                    FloatingCharacterOverlay(
+                        state = characterState,
+                        onExpand = {
+                            viewModel.characterModule.dismissMiniOverlay()
+                            navigateTo(NexioRoutes.ROUTE_VOICE_ASSISTANT)
+                        },
+                        onDismiss = { viewModel.characterModule.dismissMiniOverlay() },
+                        modifier = Modifier
+                            .align(alignment)
+                            .padding(12.dp),
+                    )
+                }
+            }
+        }
+    }
+}
