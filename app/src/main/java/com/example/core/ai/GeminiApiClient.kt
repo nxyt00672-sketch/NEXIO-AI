@@ -36,19 +36,24 @@ class GeminiApiClient(
 
     override val supportedModels: List<AiModelOption> = listOf(
         AiModelOption(
-            id = "gemini-2.5-flash",
-            displayName = "Gemini 2.5 Flash",
-            summary = "Fast, balanced multimodal intelligence",
+            id = "gemini-4-hydrogen",
+            displayName = "Gemini 4 Hydrogen",
+            summary = "Balanced flagship intelligence & multimodal speed",
         ),
         AiModelOption(
-            id = "gemini-2.5-pro",
-            displayName = "Gemini 2.5 Pro",
-            summary = "Deep reasoning and complex workflows",
+            id = "gemini-3.8-flash",
+            displayName = "Gemini 3.8 Flash",
+            summary = "Fast everyday chat, live voice & low latency",
         ),
         AiModelOption(
-            id = "gemini-2.0-flash",
-            displayName = "Gemini 2.0 Flash",
-            summary = "Low-latency lightweight tasks",
+            id = "gemini-3.5-flash-lite",
+            displayName = "Gemini 3.5 Flash-Lite",
+            summary = "Ultra-lightweight battery & thermal saver",
+        ),
+        AiModelOption(
+            id = "gemini-4-neon",
+            displayName = "Gemini 4 Neon",
+            summary = "Deep reasoning, coding & multi-step agents",
         ),
     )
 
@@ -234,10 +239,13 @@ class GeminiApiClient(
                     null
                 }
             }
+            val preferredSupportedIds = supportedModels.map { it.id }
             val resolvedModel = when {
                 discovered.contains(preferredModelId) -> preferredModelId
-                discovered.isNotEmpty() -> discovered.first()
-                else -> preferredModelId
+                discovered.isNotEmpty() ->
+                    preferredSupportedIds.firstOrNull { discovered.contains(it) } ?: discovered.first()
+                preferredSupportedIds.contains(preferredModelId) -> preferredModelId
+                else -> DEFAULT_MODEL_ID
             }
             AiHealthResult.Healthy(
                 providerId = providerId,
@@ -262,14 +270,18 @@ class GeminiApiClient(
             val root = mapAdapter.fromJson(body) ?: emptyMap()
             val candidates = root["candidates"] as? List<Map<String, Any?>> ?: emptyList()
             val firstCandidate = candidates.firstOrNull()
+            val finishReason = firstCandidate?.get("finishReason") as? String
             val content = firstCandidate?.get("content") as? Map<String, Any?>
             val parts = content?.get("parts") as? List<Map<String, Any?>> ?: emptyList()
             val text = parts.mapNotNull { it["text"] as? String }.joinToString(separator = "").trim()
 
             if (text.isEmpty()) {
-                AiGenerationResult.Failure(
-                    AiError.ParseError("Gemini returned an empty response payload."),
-                )
+                val reasonMessage = when (finishReason) {
+                    "SAFETY", "RECITATION", "PROHIBITED_CONTENT", "BLOCKLIST" ->
+                        "Response filtered by Gemini ($finishReason). Try rephrasing your prompt."
+                    else -> "Gemini returned an empty response payload."
+                }
+                AiGenerationResult.Failure(AiError.ParseError(reasonMessage))
             } else {
                 AiGenerationResult.Success(text = text, modelId = modelId, latencyMs = latencyMs)
             }
@@ -316,6 +328,11 @@ class GeminiApiClient(
                     statusCode = statusCode,
                     message = apiMessage.ifBlank { "Gemini service temporarily unavailable (HTTP $statusCode)." },
                 )
+            statusCode == 404 || statusText == "NOT_FOUND" ->
+                AiError.ClientError(
+                    statusCode = statusCode,
+                    message = apiMessage.ifBlank { "Selected Gemini model is unavailable or retired (HTTP $statusCode)." },
+                )
             else ->
                 AiError.ClientError(
                     statusCode = statusCode,
@@ -340,6 +357,7 @@ class GeminiApiClient(
 
     companion object {
         const val DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com"
+        const val DEFAULT_MODEL_ID = "gemini-4-hydrogen"
         private const val HEADER_API_KEY = "x-goog-api-key"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     }

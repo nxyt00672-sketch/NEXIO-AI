@@ -1,5 +1,7 @@
 package com.example.core.entitlement
 
+import android.content.Context
+import android.content.SharedPreferences
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -55,11 +57,25 @@ data class EntitlementState(
 
 /**
  * Manages Free vs. Pro feature gates with strictly zero ads and no payment integration.
- * Defaults to [EntitlementTier.FREE].
+ * Defaults to [EntitlementTier.FREE] and persists local Pro Preview state when [context] is supplied.
  */
-class EntitlementManager {
-    private val _state = MutableStateFlow(EntitlementState())
+class EntitlementManager(context: Context? = null) {
+    private val prefs: SharedPreferences? = context?.applicationContext?.getSharedPreferences(
+        PREFS_NAME,
+        Context.MODE_PRIVATE,
+    )
+
+    private val _state = MutableStateFlow(buildInitialState())
     val state: StateFlow<EntitlementState> = _state.asStateFlow()
+
+    private fun buildInitialState(): EntitlementState {
+        val proPreview = prefs?.getBoolean(KEY_PRO_PREVIEW, false) ?: false
+        return EntitlementState(
+            tier = if (proPreview) EntitlementTier.PRO else EntitlementTier.FREE,
+            adsEnabled = false,
+            isPreviewOverrideActive = proPreview,
+        )
+    }
 
     fun hasAccess(feature: FeatureGate): Boolean = _state.value.hasAccess(feature)
 
@@ -68,6 +84,7 @@ class EntitlementManager {
      * without introducing payment gateways.
      */
     fun setProPreviewEnabled(enabled: Boolean) {
+        prefs?.edit()?.putBoolean(KEY_PRO_PREVIEW, enabled)?.apply()
         _state.update {
             it.copy(
                 tier = if (enabled) EntitlementTier.PRO else EntitlementTier.FREE,
@@ -75,5 +92,10 @@ class EntitlementManager {
                 isPreviewOverrideActive = enabled,
             )
         }
+    }
+
+    private companion object {
+        const val PREFS_NAME = "nexio_entitlement_prefs"
+        const val KEY_PRO_PREVIEW = "pro_preview_enabled"
     }
 }

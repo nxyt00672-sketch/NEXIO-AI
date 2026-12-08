@@ -2,8 +2,10 @@ package com.example.ui.screens
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -12,12 +14,14 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -27,22 +31,29 @@ import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Hearing
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
+import androidx.compose.material.icons.rounded.PanTool
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -56,6 +67,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.example.core.ai.AiTurnRole
 import com.example.core.ai.ConnectionUiState
 import com.example.core.entitlement.EntitlementState
 import com.example.core.entitlement.FeatureGate
@@ -65,12 +80,19 @@ import com.example.modules.character.CharacterGesture
 import com.example.modules.character.CharacterState
 import com.example.modules.character.CharacterViewport
 import com.example.modules.character.CharacterViewportMode
+import com.example.modules.ownervoice.OwnerEnrollmentStatus
+import com.example.modules.ownervoice.OwnerGateDecision
+import com.example.modules.ownervoice.OwnerVoiceState
+import com.example.modules.voice.LiveSessionPhase
 import com.example.modules.voice.VoiceLanguage
 import com.example.modules.voice.VoiceUiState
 import com.example.ui.components.ConnectionStatusPill
 import com.example.ui.components.EntitlementBadge
 import com.example.ui.components.NexioGlassCard
 import com.example.ui.components.NexioSectionHeader
+import com.example.ui.components.OfflineRetryBanner
+import com.example.ui.theme.LocalNexioColors
+import kotlin.math.abs
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -78,8 +100,14 @@ fun VoiceAssistantScreen(
     connectionState: ConnectionUiState,
     entitlementState: EntitlementState,
     voiceState: VoiceUiState,
+    ownerVoiceState: OwnerVoiceState,
     characterState: CharacterState,
     onUpdateMicPermission: (Boolean) -> Unit,
+    onStartLiveSession: () -> Unit,
+    onStopLiveSession: () -> Unit,
+    onInterruptAssistant: () -> Unit,
+    onSetContinuousTurn: (Boolean) -> Unit,
+    onClearLiveHistory: () -> Unit,
     onToggleListening: () -> Unit,
     onSubmitTextVoicePrompt: (String) -> Unit,
     onSpeakReply: (String) -> Unit,
@@ -88,14 +116,26 @@ fun VoiceAssistantScreen(
     onSetAutoSpeak: (Boolean) -> Unit,
     onToggleWakeWord: (Boolean) -> Unit,
     onClearVoiceError: () -> Unit,
+    onToggleOmGuardian: (Boolean) -> Unit,
+    onSetOmThreshold: (Float) -> Unit,
+    onEnrollOmVoice: () -> Unit,
+    onVerifyOmVoice: () -> Unit,
+    onResetOmVoice: () -> Unit,
+    onClearOmError: () -> Unit,
     onSelectExpression: (CharacterExpression) -> Unit,
     onTriggerGesture: (CharacterGesture) -> Unit,
     onSelectViewportMode: (CharacterViewportMode) -> Unit,
     onPulseLipSync: () -> Unit,
+    onLoadBundledGlb: () -> Unit,
+    onLoadLocalGlb: (Uri) -> Unit,
+    onClearGlb: () -> Unit,
+    onSetThermalSaver: (Boolean) -> Unit,
     onClearCharacterError: () -> Unit,
+    onRetryConnection: () -> Unit,
     onOpenSettingsApi: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val nexioColors = LocalNexioColors.current
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
     var fallbackPrompt by rememberSaveable { mutableStateOf("") }
@@ -109,12 +149,49 @@ fun VoiceAssistantScreen(
         }
     }
 
-    LaunchedEffect(Unit) {
-        val granted = ContextCompat.checkSelfPermission(
-            context,
-            Manifest.permission.RECORD_AUDIO,
-        ) == PackageManager.PERMISSION_GRANTED
+    val omMicPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
         onUpdateMicPermission(granted)
+        if (granted) {
+            onEnrollOmVoice()
+        }
+    }
+
+    val omVerifyMicPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        onUpdateMicPermission(granted)
+        if (granted) {
+            onVerifyOmVoice()
+        }
+    }
+
+    val glbPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            onLoadLocalGlb(uri)
+        }
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, context) {
+        fun syncMicPermission() {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.RECORD_AUDIO,
+            ) == PackageManager.PERMISSION_GRANTED
+            onUpdateMicPermission(granted)
+        }
+        syncMicPermission()
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                syncMicPermission()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     Box(
@@ -136,14 +213,14 @@ fun VoiceAssistantScreen(
                 ) {
                     Column {
                         Text(
-                            text = "Voice & 3D NEXIO",
+                            text = "Voice & 3D",
                             style = MaterialTheme.typography.headlineSmall,
                         )
                         Text(
                             text = if (entitlementState.hasAccess(FeatureGate.VOICE_3D_AVATAR)) {
-                                "Pro Avatar & Voice Active"
+                                "Pro Avatar Active"
                             } else {
-                                "Base Voice Active · 3D Avatar Pro Slot Ready"
+                                "3D Character Ready"
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -154,10 +231,20 @@ fun VoiceAssistantScreen(
             }
 
             item {
-                ConnectionStatusPill(
-                    status = connectionState.status,
-                    onClick = onOpenSettingsApi,
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ConnectionStatusPill(
+                        status = connectionState.status,
+                        isNetworkAvailable = connectionState.isNetworkAvailable,
+                        onClick = onOpenSettingsApi,
+                    )
+                    OfflineRetryBanner(
+                        isNetworkAvailable = connectionState.isNetworkAvailable,
+                        status = connectionState.status,
+                        hasKeyStored = connectionState.hasKeyStored,
+                        onRetry = onRetryConnection,
+                        onOpenSettings = onOpenSettingsApi,
+                    )
+                }
             }
 
             // 1. CharacterModule 3D Viewport Slot
@@ -168,7 +255,10 @@ fun VoiceAssistantScreen(
                     onRecover = onClearCharacterError,
                 ) {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        CharacterViewport(state = characterState)
+                        CharacterViewport(
+                            state = characterState,
+                            onExpandToStage = { onSelectViewportMode(CharacterViewportMode.EXPANDED_STAGE) },
+                        )
 
                         SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                             val modes = CharacterViewportMode.entries
@@ -186,27 +276,152 @@ fun VoiceAssistantScreen(
                                 }
                             }
                         }
+
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            FilledTonalButton(
+                                onClick = onLoadBundledGlb,
+                                enabled = !characterState.isLoadingAsset,
+                                modifier = Modifier
+                                    .defaultMinSize(minHeight = 48.dp)
+                                    .testTag("character_load_bundled_glb_button"),
+                            ) {
+                                Text(if (characterState.isLoadingAsset) "Loading…" else "Load Bundled .glb")
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    glbPickerLauncher.launch(
+                                        arrayOf("model/gltf-binary", "application/octet-stream", "*/*"),
+                                    )
+                                },
+                                enabled = !characterState.isLoadingAsset,
+                                modifier = Modifier
+                                    .defaultMinSize(minHeight = 48.dp)
+                                    .testTag("character_pick_local_glb_button"),
+                            ) {
+                                Text("Pick Local .glb")
+                            }
+                            if (characterState.assetSlot.isAssetLoaded) {
+                                TextButton(
+                                    onClick = onClearGlb,
+                                    modifier = Modifier
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .testTag("character_clear_glb_button"),
+                                ) {
+                                    Text("Use Fallback")
+                                }
+                            }
+                        }
                     }
                 }
             }
 
-            // 2. VoiceModule Controls & STT / TTS
+            // 2. Live Conversation Session & VoiceModule Controls
             item {
                 ModuleErrorBoundary(
                     moduleName = "VoiceModule",
                     errorMessage = voiceState.moduleError,
                     onRecover = onClearVoiceError,
                 ) {
-                    NexioGlassCard {
+                    NexioGlassCard(
+                        accentBorder = when (voiceState.sessionPhase) {
+                            LiveSessionPhase.LISTENING, LiveSessionPhase.SPEAKING -> nexioColors.cyanGlow.copy(alpha = 0.55f)
+                            LiveSessionPhase.RECONNECTING -> nexioColors.warning.copy(alpha = 0.6f)
+                            LiveSessionPhase.ERROR -> MaterialTheme.colorScheme.error.copy(alpha = 0.6f)
+                            else -> null
+                        },
+                    ) {
                         Column(
                             modifier = Modifier.padding(16.dp),
                             verticalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "Live Conversation",
+                                    style = MaterialTheme.typography.titleMedium,
+                                )
+                                LivePhaseChip(
+                                    phase = voiceState.sessionPhase,
+                                    reconnectAttempt = voiceState.reconnectAttempt,
+                                    maxReconnectAttempts = voiceState.maxReconnectAttempts,
+                                )
+                            }
+
                             Text(
                                 text = voiceState.statusNote,
                                 style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                                color = MaterialTheme.colorScheme.primary,
+                                color = if (voiceState.sessionPhase == LiveSessionPhase.ERROR) {
+                                    MaterialTheme.colorScheme.error
+                                } else {
+                                    MaterialTheme.colorScheme.primary
+                                },
                             )
+
+                            // Start / Interrupt / Stop Live Session controls
+                            FlowRow(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Button(
+                                    onClick = onStartLiveSession,
+                                    enabled = !voiceState.liveSessionActive || voiceState.sessionPhase == LiveSessionPhase.ERROR,
+                                    modifier = Modifier
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .testTag("live_session_start_button"),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.PlayArrow,
+                                        contentDescription = "Start live conversation",
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Spacer(modifier = Modifier.size(6.dp))
+                                    Text(if (voiceState.sessionPhase == LiveSessionPhase.ERROR) "Reconnect Live" else "Start Live")
+                                }
+
+                                val canInterrupt = voiceState.isThinking ||
+                                    voiceState.isSpeaking ||
+                                    voiceState.sessionPhase == LiveSessionPhase.CONNECTING ||
+                                    voiceState.sessionPhase == LiveSessionPhase.RECONNECTING
+                                FilledTonalButton(
+                                    onClick = onInterruptAssistant,
+                                    enabled = canInterrupt,
+                                    modifier = Modifier
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .testTag("live_session_interrupt_button"),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.PanTool,
+                                        contentDescription = "Interrupt NEXIO",
+                                        modifier = Modifier.size(17.dp),
+                                    )
+                                    Spacer(modifier = Modifier.size(6.dp))
+                                    Text("Interrupt")
+                                }
+
+                                OutlinedButton(
+                                    onClick = onStopLiveSession,
+                                    enabled = voiceState.liveSessionActive || voiceState.sessionPhase != LiveSessionPhase.IDLE,
+                                    modifier = Modifier
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .testTag("live_session_stop_button"),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Stop,
+                                        contentDescription = "Stop live conversation",
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Spacer(modifier = Modifier.size(6.dp))
+                                    Text("Stop")
+                                }
+                            }
 
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -243,7 +458,7 @@ fun VoiceAssistantScreen(
                                     Spacer(modifier = Modifier.size(8.dp))
                                     Text(
                                         when {
-                                            !voiceState.hasMicPermission -> "Grant Mic & Listen"
+                                            !voiceState.hasMicPermission -> "Grant Mic"
                                             voiceState.isListening -> "Stop Listening"
                                             else -> "Start Listening"
                                         },
@@ -257,7 +472,7 @@ fun VoiceAssistantScreen(
                                         } else {
                                             onSpeakReply(
                                                 voiceState.lastReply.ifBlank {
-                                                    "Hello! I am NEXIO, your assistant."
+                                                    "Hello! I am NEXIO."
                                                 },
                                             )
                                         }
@@ -274,7 +489,7 @@ fun VoiceAssistantScreen(
                                         modifier = Modifier.size(18.dp),
                                     )
                                     Spacer(modifier = Modifier.size(6.dp))
-                                    Text(if (voiceState.isSpeaking) "Stop TTS" else "Speak")
+                                    Text(if (voiceState.isSpeaking) "Stop" else "Speak")
                                 }
                             }
 
@@ -298,7 +513,7 @@ fun VoiceAssistantScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Text(
-                                    text = "Auto-Speak Gemini Replies (TTS)",
+                                    text = "Auto-Speak Replies",
                                     style = MaterialTheme.typography.bodyMedium,
                                 )
                                 Switch(
@@ -308,18 +523,69 @@ fun VoiceAssistantScreen(
                                 )
                             }
 
-                            if (voiceState.partialTranscript.isNotBlank() || voiceState.lastTranscript.isNotBlank()) {
-                                Text(
-                                    text = "Heard: ${voiceState.partialTranscript.ifBlank { voiceState.lastTranscript }}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Continuous Turn",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                    )
+                                    Text(
+                                        text = "Listen again after each reply",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Switch(
+                                    checked = voiceState.continuousTurnMode,
+                                    onCheckedChange = onSetContinuousTurn,
+                                    modifier = Modifier.testTag("live_continuous_turn_switch"),
                                 )
                             }
-                            if (voiceState.lastReply.isNotBlank()) {
+
+                            if (voiceState.partialTranscript.isNotBlank()) {
                                 Text(
-                                    text = "NEXIO: ${voiceState.lastReply}",
-                                    style = MaterialTheme.typography.bodyMedium,
+                                    text = "Hearing: ${voiceState.partialTranscript}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.primary,
                                 )
+                            }
+
+                            if (voiceState.liveTurns.isNotEmpty()) {
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text = "Recent Live Turns",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                        TextButton(
+                                            onClick = onClearLiveHistory,
+                                            modifier = Modifier.testTag("live_clear_history_button"),
+                                        ) {
+                                            Text("Clear")
+                                        }
+                                    }
+                                    voiceState.liveTurns.takeLast(4).forEach { turn ->
+                                        val prefix = if (turn.role == AiTurnRole.USER) "You" else "NEXIO"
+                                        Text(
+                                            text = "$prefix: ${turn.text}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = if (turn.role == AiTurnRole.MODEL) {
+                                                MaterialTheme.colorScheme.onSurface
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            },
+                                        )
+                                    }
+                                }
                             }
 
                             // Fallback prompt input when testing on emulator without SpeechRecognizer
@@ -371,7 +637,188 @@ fun VoiceAssistantScreen(
                 }
             }
 
-            // 3. "Hello NEXIO" Wake-Word Slot Placeholder
+            // 3. "Om" Owner Voice Guardian (Phase 3A)
+            item {
+                ModuleErrorBoundary(
+                    moduleName = "Om Guardian",
+                    errorMessage = ownerVoiceState.moduleError,
+                    onRecover = onClearOmError,
+                ) {
+                    val accent = when {
+                        ownerVoiceState.lastDecision == OwnerGateDecision.DROP_FLUSH -> nexioColors.warning
+                        ownerVoiceState.guardianEnabled -> nexioColors.success
+                        else -> null
+                    }
+                    NexioGlassCard(accentBorder = accent?.copy(alpha = 0.55f)) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Shield,
+                                        contentDescription = "Om Owner Voice Guardian",
+                                        tint = if (ownerVoiceState.guardianEnabled) {
+                                            nexioColors.success
+                                        } else {
+                                            MaterialTheme.colorScheme.primary
+                                        },
+                                    )
+                                    Column {
+                                        Text(
+                                            text = "Om · Owner Voice Guardian",
+                                            style = MaterialTheme.typography.titleMedium,
+                                        )
+                                        Text(
+                                            text = "${ownerVoiceState.enrollmentStatus.label} · ~${ownerVoiceState.estimatedModelFootprintMb} MB on-device",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                                Switch(
+                                    checked = ownerVoiceState.guardianEnabled,
+                                    onCheckedChange = onToggleOmGuardian,
+                                    modifier = Modifier.testTag("om_guardian_toggle_switch"),
+                                )
+                            }
+
+                            Text(
+                                text = ownerVoiceState.statusNote,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (ownerVoiceState.lastDecision == OwnerGateDecision.DROP_FLUSH) {
+                                    nexioColors.warning
+                                } else {
+                                    MaterialTheme.colorScheme.onSurface
+                                },
+                            )
+
+                            if (ownerVoiceState.lastMatchScore != null) {
+                                val score = ownerVoiceState.lastMatchScore
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Text(
+                                            text = "Owner Match: ${(score * 100).toInt()}%",
+                                            style = MaterialTheme.typography.labelMedium,
+                                        )
+                                        Text(
+                                            text = ownerVoiceState.lastDecision.label,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = if (ownerVoiceState.lastDecision == OwnerGateDecision.PASS) {
+                                                nexioColors.success
+                                            } else {
+                                                nexioColors.warning
+                                            },
+                                        )
+                                    }
+                                    LinearProgressIndicator(
+                                        progress = { score.coerceIn(0f, 1f) },
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
+                            }
+
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                val presets = listOf(
+                                    Triple("Relaxed 70%", 0.70f, "om_threshold_relaxed"),
+                                    Triple("Balanced 78%", 0.78f, "om_threshold_balanced"),
+                                    Triple("Strict 86%", 0.86f, "om_threshold_strict"),
+                                )
+                                presets.forEach { (label, value, tag) ->
+                                    FilterChip(
+                                        selected = abs(ownerVoiceState.matchThreshold - value) < 0.02f,
+                                        onClick = { onSetOmThreshold(value) },
+                                        label = { Text(label) },
+                                        modifier = Modifier.testTag(tag),
+                                    )
+                                }
+                            }
+
+                            FlowRow(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                val sampling = ownerVoiceState.enrollmentStatus == OwnerEnrollmentStatus.ENROLLING
+                                Button(
+                                    onClick = {
+                                        if (!voiceState.hasMicPermission) {
+                                            omMicPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                        } else {
+                                            onEnrollOmVoice()
+                                        }
+                                    },
+                                    enabled = !sampling && !ownerVoiceState.isVerifyingMic,
+                                    modifier = Modifier
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .testTag("om_enroll_button"),
+                                ) {
+                                    Text(
+                                        when {
+                                            sampling -> "Sampling…"
+                                            !voiceState.hasMicPermission -> "Grant Mic & Enroll"
+                                            ownerVoiceState.isProfileEnrolled -> "Re-Enroll"
+                                            else -> "Enroll Voice"
+                                        },
+                                    )
+                                }
+
+                                OutlinedButton(
+                                    onClick = {
+                                        if (!voiceState.hasMicPermission) {
+                                            omVerifyMicPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                        } else {
+                                            onVerifyOmVoice()
+                                        }
+                                    },
+                                    enabled = ownerVoiceState.isProfileEnrolled &&
+                                        !ownerVoiceState.isVerifyingMic &&
+                                        !sampling,
+                                    modifier = Modifier
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .testTag("om_verify_button"),
+                                ) {
+                                    Text(if (ownerVoiceState.isVerifyingMic) "Checking…" else "Verify Gate")
+                                }
+
+                                if (ownerVoiceState.isProfileEnrolled) {
+                                    TextButton(
+                                        onClick = onResetOmVoice,
+                                        modifier = Modifier
+                                            .defaultMinSize(minHeight = 48.dp)
+                                            .testTag("om_reset_button"),
+                                    ) {
+                                        Text("Reset")
+                                    }
+                                }
+                            }
+
+                            Text(
+                                text = ownerVoiceState.distanceLimitationNote,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 4. "Hello NEXIO" Wake-Word Slot Placeholder
             item {
                 NexioGlassCard {
                     Column(
@@ -412,11 +859,11 @@ fun VoiceAssistantScreen(
                 }
             }
 
-            // 4. 3D Avatar Expression, Gesture & Lip-Sync Hooks
+            // 5. 3D Avatar Expression, Gesture & Lip-Sync Hooks
             item {
                 NexioSectionHeader(
-                    title = "3D Avatar Hooks (Expression · Gesture · Lip-Sync)",
-                    subtitle = "Ready to drive a future GLB/GLTF character rig",
+                    title = "Character Controls",
+                    subtitle = "Expressions, gestures & lip-sync",
                 )
             }
 
@@ -464,11 +911,66 @@ fun VoiceAssistantScreen(
                                 modifier = Modifier.size(18.dp),
                             )
                             Spacer(modifier = Modifier.size(8.dp))
-                            Text("Preview Lip-Sync Pulse")
+                            Text("Test Lip-Sync")
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Thermal Saver Render Mode",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                )
+                                Text(
+                                    text = "Caps motion & triangle budget to avoid heating",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Switch(
+                                checked = characterState.thermalSaverEnabled,
+                                onCheckedChange = onSetThermalSaver,
+                                modifier = Modifier.testTag("character_thermal_saver_switch"),
+                            )
                         }
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun LivePhaseChip(
+    phase: LiveSessionPhase,
+    reconnectAttempt: Int,
+    maxReconnectAttempts: Int,
+) {
+    val nexioColors = LocalNexioColors.current
+    val (label, accent) = when (phase) {
+        LiveSessionPhase.IDLE -> "Idle" to MaterialTheme.colorScheme.onSurfaceVariant
+        LiveSessionPhase.CONNECTING -> "Connecting…" to nexioColors.cobaltGlow
+        LiveSessionPhase.LISTENING -> "Listening" to nexioColors.cyanGlow
+        LiveSessionPhase.THINKING -> "Thinking…" to nexioColors.violetGlow
+        LiveSessionPhase.SPEAKING -> "Speaking" to nexioColors.success
+        LiveSessionPhase.RECONNECTING ->
+            "Reconnecting ($reconnectAttempt/$maxReconnectAttempts)" to nexioColors.warning
+        LiveSessionPhase.ERROR -> "Error" to MaterialTheme.colorScheme.error
+    }
+
+    Surface(
+        modifier = Modifier.testTag("live_session_phase_badge"),
+        shape = CircleShape,
+        color = accent.copy(alpha = 0.14f),
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.4f)),
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            color = accent,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+        )
     }
 }

@@ -30,6 +30,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -45,6 +46,7 @@ import com.example.modules.character.CharacterState
 import com.example.modules.character.CharacterViewportMode
 import com.example.modules.character.FloatingCharacterOverlay
 import com.example.modules.chat.ChatUiState
+import com.example.modules.ownervoice.OwnerVoiceState
 import com.example.modules.taskagent.TaskAgentUiState
 import com.example.modules.voice.VoiceUiState
 import com.example.ui.MainViewModel
@@ -69,6 +71,7 @@ class MainActivity : ComponentActivity() {
             entitlementManager = app.entitlementManager,
             chatModule = app.chatModule,
             voiceModule = app.voiceModule,
+            ownerVoiceModule = app.ownerVoiceModule,
             characterModule = app.characterModule,
             automationModule = app.automationModule,
             taskAgentModule = app.taskAgentModule,
@@ -84,6 +87,7 @@ class MainActivity : ComponentActivity() {
             val entitlementState by viewModel.entitlementState.collectAsStateWithLifecycle()
             val chatState by viewModel.chatState.collectAsStateWithLifecycle()
             val voiceState by viewModel.voiceState.collectAsStateWithLifecycle()
+            val ownerVoiceState by viewModel.ownerVoiceState.collectAsStateWithLifecycle()
             val characterState by viewModel.characterState.collectAsStateWithLifecycle()
             val automationState by viewModel.automationState.collectAsStateWithLifecycle()
             val taskAgentState by viewModel.taskAgentState.collectAsStateWithLifecycle()
@@ -101,6 +105,7 @@ class MainActivity : ComponentActivity() {
                         entitlementState = entitlementState,
                         chatState = chatState,
                         voiceState = voiceState,
+                        ownerVoiceState = ownerVoiceState,
                         characterState = characterState,
                         automationState = automationState,
                         taskAgentState = taskAgentState,
@@ -119,6 +124,13 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onStop() {
+        super.onStop()
+        if (!isChangingConfigurations) {
+            (application as? NexioApplication)?.onAppBackgrounded()
+        }
+    }
 }
 
 @Composable
@@ -129,6 +141,7 @@ private fun NexioNavigationShell(
     entitlementState: EntitlementState,
     chatState: ChatUiState,
     voiceState: VoiceUiState,
+    ownerVoiceState: OwnerVoiceState,
     characterState: CharacterState,
     automationState: AutomationUiState,
     taskAgentState: TaskAgentUiState,
@@ -232,25 +245,35 @@ private fun NexioNavigationShell(
                             HomeHubScreen(
                                 connectionState = connectionState,
                                 entitlementState = entitlementState,
+                                ownerVoiceState = ownerVoiceState,
                                 chatState = chatState,
                                 themeMode = themeMode,
                                 onCycleTheme = { viewModel.cycleThemeMode() },
                                 onReplayIntro = { viewModel.replayBrandIntro() },
+                                onRetryConnection = { viewModel.testConnection() },
                                 onSelectLanguage = { viewModel.chatModule.setLanguageMode(it) },
                                 onSendMessage = { viewModel.chatModule.sendMessage(it) },
                                 onRetryMessage = { viewModel.chatModule.retryLastPrompt(it) },
+                                onStopGeneration = { viewModel.chatModule.stopGeneration() },
                                 onClearChat = { viewModel.chatModule.clearConversation() },
                                 onClearChatModuleError = { viewModel.chatModule.clearModuleError() },
                                 onNavigate = { navigateTo(it) },
                             )
                         }
                         composable(NexioRoutes.ROUTE_VOICE_ASSISTANT) {
+                            val appContext = LocalContext.current.applicationContext
                             VoiceAssistantScreen(
                                 connectionState = connectionState,
                                 entitlementState = entitlementState,
                                 voiceState = voiceState,
+                                ownerVoiceState = ownerVoiceState,
                                 characterState = characterState,
                                 onUpdateMicPermission = { viewModel.voiceModule.updateMicPermission(it) },
+                                onStartLiveSession = { viewModel.voiceModule.startLiveSession() },
+                                onStopLiveSession = { viewModel.voiceModule.stopLiveSession() },
+                                onInterruptAssistant = { viewModel.voiceModule.interruptAssistant() },
+                                onSetContinuousTurn = { viewModel.voiceModule.setContinuousTurnMode(it) },
+                                onClearLiveHistory = { viewModel.voiceModule.clearLiveHistory() },
                                 onToggleListening = { viewModel.voiceModule.toggleListening() },
                                 onSubmitTextVoicePrompt = { viewModel.voiceModule.submitVoicePrompt(it) },
                                 onSpeakReply = { viewModel.voiceModule.speakText(it) },
@@ -259,11 +282,22 @@ private fun NexioNavigationShell(
                                 onSetAutoSpeak = { viewModel.voiceModule.setAutoSpeakReplies(it) },
                                 onToggleWakeWord = { viewModel.voiceModule.toggleWakeWordPlaceholder(it) },
                                 onClearVoiceError = { viewModel.voiceModule.clearModuleError() },
+                                onToggleOmGuardian = { viewModel.ownerVoiceModule.setGuardianEnabled(it) },
+                                onSetOmThreshold = { viewModel.ownerVoiceModule.setThreshold(it) },
+                                onEnrollOmVoice = { viewModel.ownerVoiceModule.startMicEnrollment(voiceState.hasMicPermission) },
+                                onVerifyOmVoice = { viewModel.ownerVoiceModule.runQuickMicVerification(voiceState.hasMicPermission) },
+                                onResetOmVoice = { viewModel.ownerVoiceModule.resetVerification() },
+                                onClearOmError = { viewModel.ownerVoiceModule.clearModuleError() },
                                 onSelectExpression = { viewModel.characterModule.setExpression(it) },
                                 onTriggerGesture = { viewModel.characterModule.triggerGesture(it) },
                                 onSelectViewportMode = { viewModel.characterModule.setViewportMode(it) },
                                 onPulseLipSync = { viewModel.characterModule.pulseSampleLipSync() },
+                                onLoadBundledGlb = { viewModel.characterModule.loadBundledGlb(appContext) },
+                                onLoadLocalGlb = { uri -> viewModel.characterModule.loadLocalGlb(appContext, uri) },
+                                onClearGlb = { viewModel.characterModule.clearGlbAsset() },
+                                onSetThermalSaver = { viewModel.characterModule.setThermalSaverEnabled(it) },
                                 onClearCharacterError = { viewModel.characterModule.clearModuleError() },
+                                onRetryConnection = { viewModel.testConnection() },
                                 onOpenSettingsApi = { navigateTo(NexioRoutes.ROUTE_SETTINGS_API) },
                             )
                         }
@@ -271,25 +305,44 @@ private fun NexioNavigationShell(
                             AutomationsTasksScreen(
                                 connectionState = connectionState,
                                 entitlementState = entitlementState,
+                                ownerVoiceState = ownerVoiceState,
                                 automationState = automationState,
                                 taskAgentState = taskAgentState,
-                                onRequestPhoneSlotConfirm = { viewModel.automationModule.requestPhoneSlotConfirmation(it) },
-                                onConfirmPhoneSlot = { id, ok -> viewModel.automationModule.confirmPhoneSlotPermission(id, ok) },
+                                onRetryConnection = { viewModel.testConnection() },
+                                onPreparePhoneAction = { viewModel.automationModule.preparePhoneAction(it) },
+                                onDismissPhoneAction = { viewModel.automationModule.dismissPendingPhoneAction() },
+                                onRecordPhoneActionResult = { ok, msg -> viewModel.automationModule.recordPhoneActionResult(ok, msg) },
+                                onMediaProjectionConsent = { granted, available -> viewModel.automationModule.onMediaProjectionConsentResult(granted, available) },
+                                onRefreshAccessibility = { viewModel.automationModule.refreshAccessibilityAvailability(it) },
+                                onReadScreenOnDemand = { viewModel.automationModule.readScreenOnDemand() },
+                                onPrepareUiAction = { viewModel.automationModule.prepareUiAction(it) },
+                                onConfirmUiAction = { viewModel.automationModule.confirmAndExecuteUiAction(it) },
+                                onEmergencyStopUi = { viewModel.automationModule.emergencyStopAccessibility() },
+                                onResumeUiActions = { viewModel.automationModule.resumeAccessibilityActions(it) },
+                                onUpdateScreenPrompt = { viewModel.automationModule.updateScreenContextPrompt(it) },
+                                onAnalyzeScreenContext = { viewModel.automationModule.analyzeScreenContext() },
+                                onRevokeScreenConsent = { viewModel.automationModule.revokeScreenConsent() },
                                 onUpdateTranslationInput = { viewModel.automationModule.updateTranslationInput(it) },
                                 onSelectTranslationDirection = { viewModel.automationModule.setTranslationDirection(it) },
                                 onRunTranslation = { viewModel.automationModule.runTranslation() },
                                 onUpdateCodingPrompt = { viewModel.automationModule.updateCodingPrompt(it) },
                                 onRunCodingAssistant = { viewModel.automationModule.runCodingAssistant() },
+                                onSelectEcosystemPreset = { platform, preset -> viewModel.automationModule.selectEcosystemPreset(platform, preset) },
+                                onUpdateEcosystemTopic = { platform, topic -> viewModel.automationModule.updateEcosystemTopic(platform, topic) },
+                                onUpdateEcosystemDraft = { platform, draft -> viewModel.automationModule.updateEcosystemDraft(platform, draft) },
+                                onGenerateEcosystemDraft = { viewModel.automationModule.generateEcosystemDraft(it) },
                                 onRequestEcosystemConfirm = { viewModel.automationModule.requestEcosystemConfirmation(it) },
-                                onConfirmEcosystem = { platform, ok -> viewModel.automationModule.confirmEcosystemPreview(platform, ok) },
+                                onConfirmEcosystem = { platform, ok, note, succeeded -> viewModel.automationModule.confirmEcosystemPreview(platform, ok, note, succeeded) },
                                 onClearAutomationError = { viewModel.automationModule.clearModuleError() },
                                 onEnqueueTask = { viewModel.taskAgentModule.enqueueTask(it) },
                                 onApproveTaskPermission = { viewModel.taskAgentModule.approvePermission(it) },
+                                onRejectTaskPermission = { viewModel.taskAgentModule.rejectPermission(it) },
                                 onPauseTask = { viewModel.taskAgentModule.pauseTask(it) },
                                 onResumeTask = { viewModel.taskAgentModule.resumeTask(it) },
                                 onStopTask = { viewModel.taskAgentModule.stopTask(it) },
                                 onRemoveTask = { viewModel.taskAgentModule.removeTask(it) },
                                 onClearTaskAgentError = { viewModel.taskAgentModule.clearModuleError() },
+                                onOpenVoiceAssistant = { navigateTo(NexioRoutes.ROUTE_VOICE_ASSISTANT) },
                                 onOpenSettingsApi = { navigateTo(NexioRoutes.ROUTE_SETTINGS_API) },
                             )
                         }

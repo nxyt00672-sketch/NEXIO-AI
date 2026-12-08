@@ -40,6 +40,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.core.ai.AiError
 import com.example.core.ai.ConnectionStatus
 import com.example.core.entitlement.EntitlementTier
 import com.example.ui.theme.LocalNexioColors
@@ -76,38 +77,91 @@ fun NexioLogoEmblem(
 fun ConnectionStatusPill(
     status: ConnectionStatus,
     modifier: Modifier = Modifier,
+    isNetworkAvailable: Boolean = true,
     onClick: (() -> Unit)? = null,
 ) {
     val nexioColors = LocalNexioColors.current
-    val (label, accent, icon) = when (status) {
-        is ConnectionStatus.Connected -> Triple(
-            "Gemini Online · ${status.latencyMs}ms",
+    val (label, accent, icon) = when {
+        !isNetworkAvailable -> Triple(
+            "Offline · Key Safe",
+            nexioColors.warning,
+            Icons.Rounded.ErrorOutline,
+        )
+        status is ConnectionStatus.Connected -> Triple(
+            "Connected · ${status.latencyMs}ms",
             nexioColors.success,
             Icons.Rounded.CheckCircle,
         )
-        is ConnectionStatus.Checking -> Triple(
-            "Testing Connection…",
+        status is ConnectionStatus.Checking -> Triple(
+            "Testing…",
             nexioColors.cobaltGlow,
             Icons.Rounded.HourglassTop,
         )
-        is ConnectionStatus.ConfiguredUnverified -> Triple(
-            "Key Saved · Tap to Verify",
+        status is ConnectionStatus.ConfiguredUnverified -> Triple(
+            "Key Saved · Test",
             nexioColors.warning,
             Icons.Rounded.Key,
         )
-        is ConnectionStatus.NotConfigured -> Triple(
+        status is ConnectionStatus.NotConfigured -> Triple(
             "API Key Required",
             nexioColors.warning,
             Icons.Rounded.Key,
         )
-        is ConnectionStatus.DegradedOrError -> Triple(
-            "Connection Issue",
-            MaterialTheme.colorScheme.error,
-            Icons.Rounded.ErrorOutline,
+        status is ConnectionStatus.DegradedOrError -> when (status.error) {
+            is AiError.InvalidApiKey -> Triple(
+                "Invalid Key",
+                MaterialTheme.colorScheme.error,
+                Icons.Rounded.ErrorOutline,
+            )
+            is AiError.MissingApiKey -> Triple(
+                "Missing Key",
+                nexioColors.warning,
+                Icons.Rounded.Key,
+            )
+            is AiError.QuotaExceeded -> Triple(
+                "Quota Limit",
+                MaterialTheme.colorScheme.error,
+                Icons.Rounded.ErrorOutline,
+            )
+            is AiError.RateLimited -> Triple(
+                "Rate Limit",
+                nexioColors.warning,
+                Icons.Rounded.HourglassTop,
+            )
+            is AiError.Timeout -> Triple(
+                "Timeout · Retry",
+                nexioColors.warning,
+                Icons.Rounded.ErrorOutline,
+            )
+            is AiError.NetworkUnavailable -> Triple(
+                "Network Error",
+                nexioColors.warning,
+                Icons.Rounded.ErrorOutline,
+            )
+            is AiError.ClientError -> Triple(
+                if (status.error.statusCode == 404) "Model Unavailable" else "Model Error",
+                nexioColors.warning,
+                Icons.Rounded.ErrorOutline,
+            )
+            is AiError.ServerError -> Triple(
+                "Server Busy",
+                nexioColors.warning,
+                Icons.Rounded.ErrorOutline,
+            )
+            else -> Triple(
+                "Connection Error",
+                MaterialTheme.colorScheme.error,
+                Icons.Rounded.ErrorOutline,
+            )
+        }
+        else -> Triple(
+            "API Key Required",
+            nexioColors.warning,
+            Icons.Rounded.Key,
         )
     }
 
-    val containerColor = accent.copy(alpha = 0.14f)
+    val containerColor = accent.copy(alpha = if (nexioColors.isDark) 0.16f else 0.12f)
     val content: @Composable () -> Unit = {
         Row(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
@@ -136,7 +190,7 @@ fun ConnectionStatusPill(
             modifier = modifier,
             shape = CircleShape,
             color = containerColor,
-            border = BorderStroke(1.dp, accent.copy(alpha = 0.35f)),
+            border = BorderStroke(1.dp, accent.copy(alpha = 0.42f)),
             content = content,
         )
     } else {
@@ -144,9 +198,118 @@ fun ConnectionStatusPill(
             modifier = modifier,
             shape = CircleShape,
             color = containerColor,
-            border = BorderStroke(1.dp, accent.copy(alpha = 0.35f)),
+            border = BorderStroke(1.dp, accent.copy(alpha = 0.42f)),
             content = content,
         )
+    }
+}
+
+@Composable
+fun OfflineRetryBanner(
+    isNetworkAvailable: Boolean,
+    status: ConnectionStatus,
+    hasKeyStored: Boolean,
+    onRetry: () -> Unit,
+    onOpenSettings: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val nexioColors = LocalNexioColors.current
+    val retryableFailure = (status as? ConnectionStatus.DegradedOrError)?.error?.retryable == true
+    if (isNetworkAvailable && !retryableFailure) return
+
+    val bannerText = when {
+        !isNetworkAvailable -> "Offline mode · Local Om & 3D tools work, saved API key intact."
+        status is ConnectionStatus.DegradedOrError -> status.error.message
+        else -> "Network unstable · Tap Retry."
+    }
+
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.medium,
+        color = nexioColors.warning.copy(alpha = if (nexioColors.isDark) 0.14f else 0.10f),
+        border = BorderStroke(1.dp, nexioColors.warning.copy(alpha = 0.45f)),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.ErrorOutline,
+                contentDescription = "Network status alert",
+                tint = nexioColors.warning,
+                modifier = Modifier.size(18.dp),
+            )
+            Text(
+                text = bannerText,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.weight(1f),
+            )
+            androidx.compose.material3.TextButton(
+                onClick = if (hasKeyStored) onRetry else onOpenSettings,
+            ) {
+                Text(if (hasKeyStored) "Retry" else "Settings")
+            }
+        }
+    }
+}
+
+@Composable
+fun SyncModuleChipsRow(
+    activeModelId: String,
+    omGuardianEnabled: Boolean,
+    omProfileEnrolled: Boolean,
+    onModelClick: () -> Unit,
+    onOmClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val nexioColors = LocalNexioColors.current
+    val omAccent = when {
+        omGuardianEnabled -> nexioColors.success
+        omProfileEnrolled -> MaterialTheme.colorScheme.primary
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    val omText = when {
+        omGuardianEnabled -> "Om: Active"
+        omProfileEnrolled -> "Om: Ready"
+        else -> "Om: Setup"
+    }
+
+    Row(
+        modifier = modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Surface(
+            onClick = onModelClick,
+            shape = CircleShape,
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
+            border = BorderStroke(1.dp, nexioColors.cyanGlow.copy(alpha = 0.35f)),
+        ) {
+            Text(
+                text = "Model: $activeModelId",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+            )
+        }
+        Surface(
+            onClick = onOmClick,
+            shape = CircleShape,
+            color = omAccent.copy(alpha = 0.12f),
+            border = BorderStroke(1.dp, omAccent.copy(alpha = 0.42f)),
+        ) {
+            Text(
+                text = omText,
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                color = omAccent,
+                maxLines = 1,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+            )
+        }
     }
 }
 
@@ -161,8 +324,8 @@ fun EntitlementBadge(
     Surface(
         modifier = modifier,
         shape = CircleShape,
-        color = accent.copy(alpha = 0.15f),
-        border = BorderStroke(1.dp, accent.copy(alpha = 0.4f)),
+        color = accent.copy(alpha = if (nexioColors.isDark) 0.16f else 0.12f),
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.42f)),
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
@@ -176,7 +339,7 @@ fun EntitlementBadge(
                 modifier = Modifier.size(14.dp),
             )
             Text(
-                text = "${tier.displayName.uppercase()} · NO ADS",
+                text = "${tier.displayName.uppercase()} • NO ADS",
                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
                 color = accent,
             )
@@ -214,15 +377,30 @@ fun NexioGlassCard(
     content: @Composable () -> Unit,
 ) {
     val nexioColors = LocalNexioColors.current
+    val borderBrush = if (accentBorder != null) {
+        Brush.linearGradient(
+            colors = listOf(accentBorder, accentBorder.copy(alpha = 0.55f)),
+        )
+    } else {
+        Brush.linearGradient(
+            colors = listOf(
+                nexioColors.cyanGlow.copy(alpha = if (nexioColors.isDark) 0.34f else 0.28f),
+                nexioColors.glassBorder.copy(alpha = if (nexioColors.isDark) 0.65f else 0.85f),
+                nexioColors.violetGlow.copy(alpha = if (nexioColors.isDark) 0.30f else 0.24f),
+            ),
+        )
+    }
     Surface(
         modifier = modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.large,
-        color = MaterialTheme.colorScheme.surface,
-        tonalElevation = 2.dp,
-        border = BorderStroke(
-            width = 1.dp,
-            color = accentBorder ?: nexioColors.glassBorder.copy(alpha = 0.65f),
-        ),
+        color = if (nexioColors.isDark) {
+            MaterialTheme.colorScheme.surface.copy(alpha = 0.94f)
+        } else {
+            MaterialTheme.colorScheme.surface
+        },
+        tonalElevation = if (nexioColors.isDark) 2.dp else 1.dp,
+        shadowElevation = if (nexioColors.isDark) 0.dp else 2.dp,
+        border = BorderStroke(width = 1.dp, brush = borderBrush),
         content = content,
     )
 }

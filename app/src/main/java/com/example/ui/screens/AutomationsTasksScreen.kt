@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -18,12 +19,12 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AddTask
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Pause
-import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Translate
@@ -47,6 +48,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -55,8 +57,13 @@ import com.example.core.entitlement.EntitlementState
 import com.example.core.entitlement.FeatureGate
 import com.example.core.ui.ModuleErrorBoundary
 import com.example.modules.automation.AutomationUiState
+import com.example.modules.automation.EcosystemActionPreset
 import com.example.modules.automation.EcosystemPlatform
+import com.example.modules.automation.PhoneActionIntentHelper
+import com.example.modules.automation.PhoneActionRequest
 import com.example.modules.automation.TranslationDirection
+import com.example.modules.automation.UiActionRequest
+import com.example.modules.ownervoice.OwnerVoiceState
 import com.example.modules.taskagent.AgentStage
 import com.example.modules.taskagent.AgentTask
 import com.example.modules.taskagent.AgentTaskStatus
@@ -65,6 +72,8 @@ import com.example.ui.components.ConnectionStatusPill
 import com.example.ui.components.EntitlementBadge
 import com.example.ui.components.NexioGlassCard
 import com.example.ui.components.NexioSectionHeader
+import com.example.ui.components.OfflineRetryBanner
+import com.example.ui.components.SyncModuleChipsRow
 import com.example.ui.theme.LocalNexioColors
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -72,78 +81,107 @@ import com.example.ui.theme.LocalNexioColors
 fun AutomationsTasksScreen(
     connectionState: ConnectionUiState,
     entitlementState: EntitlementState,
+    ownerVoiceState: OwnerVoiceState,
     automationState: AutomationUiState,
     taskAgentState: TaskAgentUiState,
-    onRequestPhoneSlotConfirm: (String) -> Unit,
-    onConfirmPhoneSlot: (String, Boolean) -> Unit,
+    onRetryConnection: () -> Unit,
+    onPreparePhoneAction: (PhoneActionRequest) -> Unit,
+    onDismissPhoneAction: () -> Unit,
+    onRecordPhoneActionResult: (Boolean, String) -> Unit,
+    onMediaProjectionConsent: (Boolean, Boolean) -> Unit,
+    onRefreshAccessibility: (Boolean) -> Unit,
+    onReadScreenOnDemand: () -> Unit,
+    onPrepareUiAction: (UiActionRequest) -> Unit,
+    onConfirmUiAction: (Boolean) -> Unit,
+    onEmergencyStopUi: () -> Unit,
+    onResumeUiActions: (Boolean) -> Unit,
+    onUpdateScreenPrompt: (String) -> Unit,
+    onAnalyzeScreenContext: () -> Unit,
+    onRevokeScreenConsent: () -> Unit,
     onUpdateTranslationInput: (String) -> Unit,
     onSelectTranslationDirection: (TranslationDirection) -> Unit,
     onRunTranslation: () -> Unit,
     onUpdateCodingPrompt: (String) -> Unit,
     onRunCodingAssistant: () -> Unit,
+    onSelectEcosystemPreset: (EcosystemPlatform, EcosystemActionPreset) -> Unit,
+    onUpdateEcosystemTopic: (EcosystemPlatform, String) -> Unit,
+    onUpdateEcosystemDraft: (EcosystemPlatform, String) -> Unit,
+    onGenerateEcosystemDraft: (EcosystemPlatform) -> Unit,
     onRequestEcosystemConfirm: (EcosystemPlatform) -> Unit,
-    onConfirmEcosystem: (EcosystemPlatform, Boolean) -> Unit,
+    onConfirmEcosystem: (EcosystemPlatform, Boolean, String?, Boolean) -> Unit,
     onClearAutomationError: () -> Unit,
     onEnqueueTask: (String) -> Unit,
     onApproveTaskPermission: (String) -> Unit,
+    onRejectTaskPermission: (String) -> Unit,
     onPauseTask: (String) -> Unit,
     onResumeTask: (String) -> Unit,
     onStopTask: (String) -> Unit,
     onRemoveTask: (String) -> Unit,
     onClearTaskAgentError: () -> Unit,
+    onOpenVoiceAssistant: () -> Unit,
     onOpenSettingsApi: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
     val nexioColors = LocalNexioColors.current
     var taskGoalInput by rememberSaveable { mutableStateOf("") }
 
     val agentUnlocked = entitlementState.hasAccess(FeatureGate.MULTI_STEP_AUTOMATIONS)
     val ecosystemUnlocked = entitlementState.hasAccess(FeatureGate.ECOSYSTEM_CONNECTORS)
 
-    // Explicit Phone Control consent dialog (never bypasses Android permissions)
-    automationState.pendingConfirmationSlotId?.let { slotId ->
-        val slot = automationState.phoneControlSlots.firstOrNull { it.id == slotId }
-        if (slot != null) {
-            AlertDialog(
-                onDismissRequest = { onConfirmPhoneSlot(slotId, false) },
-                title = { Text("Permission & Consent Check") },
-                text = {
-                    Text(
-                        "${slot.title} requires ${slot.requiredPermissionLabel}. " +
-                            "NEXIO never bypasses Android permissions and only prepares actions after your confirmation.",
-                    )
-                },
-                confirmButton = {
-                    Button(onClick = { onConfirmPhoneSlot(slotId, true) }) {
-                        Text("Acknowledge Slot")
-                    }
-                },
-                dismissButton = {
-                    TextButton(onClick = { onConfirmPhoneSlot(slotId, false) }) {
-                        Text("Cancel")
-                    }
-                },
-            )
-        }
-    }
-
-    // Explicit Ecosystem confirmation dialog
-    automationState.pendingEcosystemPlatform?.let { platform ->
+    // Explicit Ecosystem confirmation dialog before launching Share / View Intent
+    automationState.pendingEcosystemLaunch?.let { pending ->
         AlertDialog(
-            onDismissRequest = { onConfirmEcosystem(platform, false) },
-            title = { Text("${platform.label} Confirmation") },
+            onDismissRequest = { onConfirmEcosystem(pending.platform, false, null, false) },
+            title = { Text("Confirm ${pending.platform.label} Action") },
             text = {
-                Text(
-                    "Actions for ${platform.label} use official APIs / Android Share Intents and always require your explicit confirmation before opening or sending.",
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = pending.intentDescription,
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                    Text(
+                        text = pending.draftText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = "Uses official Android Intents / Share Sheet. Nothing is posted or sent automatically.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
             },
             confirmButton = {
-                Button(onClick = { onConfirmEcosystem(platform, true) }) {
-                    Text("Confirm Draft Slot")
+                Button(
+                    onClick = {
+                        val intent = PhoneActionIntentHelper.buildEcosystemIntent(
+                            platform = pending.platform,
+                            draftText = pending.draftText,
+                            topicHint = pending.topicHint,
+                        )
+                        val result = PhoneActionIntentHelper.launchConfirmedIntent(
+                            context = context,
+                            intent = intent,
+                            successMessage = "Opened ${pending.platform.label} intent with confirmed draft.",
+                        )
+                        onConfirmEcosystem(
+                            pending.platform,
+                            true,
+                            result.getOrElse { it.message ?: "Unable to open external app." },
+                            result.isSuccess,
+                        )
+                    },
+                    modifier = Modifier.testTag("ecosystem_confirm_launch_button"),
+                ) {
+                    Text("Confirm & Open")
                 }
             },
             dismissButton = {
-                TextButton(onClick = { onConfirmEcosystem(platform, false) }) {
+                TextButton(
+                    onClick = { onConfirmEcosystem(pending.platform, false, null, false) },
+                    modifier = Modifier.testTag("ecosystem_cancel_launch_button"),
+                ) {
                     Text("Cancel")
                 }
             },
@@ -169,11 +207,11 @@ fun AutomationsTasksScreen(
                 ) {
                     Column {
                         Text(
-                            text = "Automations & Tasks",
+                            text = "Tasks",
                             style = MaterialTheme.typography.headlineSmall,
                         )
                         Text(
-                            text = "Modular tools, translation, coding & agent pipelines",
+                            text = "Device, translation & agent workflows",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -183,17 +221,34 @@ fun AutomationsTasksScreen(
             }
 
             item {
-                ConnectionStatusPill(
-                    status = connectionState.status,
-                    onClick = onOpenSettingsApi,
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ConnectionStatusPill(
+                        status = connectionState.status,
+                        isNetworkAvailable = connectionState.isNetworkAvailable,
+                        onClick = onOpenSettingsApi,
+                    )
+                    SyncModuleChipsRow(
+                        activeModelId = connectionState.selectedModelId,
+                        omGuardianEnabled = ownerVoiceState.guardianEnabled,
+                        omProfileEnrolled = ownerVoiceState.isProfileEnrolled,
+                        onModelClick = onOpenSettingsApi,
+                        onOmClick = onOpenVoiceAssistant,
+                    )
+                    OfflineRetryBanner(
+                        isNetworkAvailable = connectionState.isNetworkAvailable,
+                        status = connectionState.status,
+                        hasKeyStored = connectionState.hasKeyStored,
+                        onRetry = onRetryConnection,
+                        onOpenSettings = onOpenSettingsApi,
+                    )
+                }
             }
 
-            // SECTION 1: Phone Control & Screen Understanding
+            // SECTION 1: Phone Control & Screen Understanding (Permission & Confirmation Safe)
             item {
                 NexioSectionHeader(
-                    title = "1. Phone Control & Screen Understanding",
-                    subtitle = "Strict permission & confirmation boundaries (never bypassed)",
+                    title = "1. Device & Screen",
+                    subtitle = "Explicit permission & confirmation required",
                 )
             }
 
@@ -203,58 +258,30 @@ fun AutomationsTasksScreen(
                     errorMessage = automationState.moduleError,
                     onRecover = onClearAutomationError,
                 ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        automationState.phoneControlSlots.forEach { slot ->
-                            NexioGlassCard {
-                                Row(
-                                    modifier = Modifier.padding(16.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.PhoneAndroid,
-                                        contentDescription = slot.title,
-                                        tint = MaterialTheme.colorScheme.primary,
-                                    )
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(slot.title, style = MaterialTheme.typography.titleMedium)
-                                        Text(
-                                            text = slot.description,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                        Text(
-                                            text = if (slot.userConfirmedForPreview) {
-                                                "Consent acknowledged for Step 2 slot"
-                                            } else {
-                                                slot.requiredPermissionLabel
-                                            },
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = if (slot.userConfirmedForPreview) {
-                                                nexioColors.success
-                                            } else {
-                                                nexioColors.warning
-                                            },
-                                        )
-                                    }
-                                    OutlinedButton(
-                                        onClick = { onRequestPhoneSlotConfirm(slot.id) },
-                                        modifier = Modifier.testTag("phone_slot_btn_${slot.id}"),
-                                    ) {
-                                        Text("Review")
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    DeviceAndScreenSection(
+                        automationState = automationState,
+                        onPreparePhoneAction = onPreparePhoneAction,
+                        onDismissPhoneAction = onDismissPhoneAction,
+                        onRecordPhoneActionResult = onRecordPhoneActionResult,
+                        onMediaProjectionConsent = onMediaProjectionConsent,
+                        onRefreshAccessibility = onRefreshAccessibility,
+                        onReadScreenOnDemand = onReadScreenOnDemand,
+                        onPrepareUiAction = onPrepareUiAction,
+                        onConfirmUiAction = onConfirmUiAction,
+                        onEmergencyStopUi = onEmergencyStopUi,
+                        onResumeUiActions = onResumeUiActions,
+                        onUpdateScreenPrompt = onUpdateScreenPrompt,
+                        onAnalyzeScreenContext = onAnalyzeScreenContext,
+                        onRevokeScreenConsent = onRevokeScreenConsent,
+                    )
                 }
             }
 
             // SECTION 2: Live Translation & Coding Assistant
             item {
                 NexioSectionHeader(
-                    title = "2. Live Translation & Coding Assistant",
-                    subtitle = "Direct Gemini tools powered by ConnectionManager",
+                    title = "2. Translate & Code",
+                    subtitle = "Direct Gemini tools",
                 )
             }
 
@@ -269,7 +296,7 @@ fun AutomationsTasksScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Icon(Icons.Rounded.Translate, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                            Text("Live Multilingual Translator", style = MaterialTheme.typography.titleMedium)
+                            Text("Live Translator", style = MaterialTheme.typography.titleMedium)
                         }
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             TranslationDirection.entries.forEach { dir ->
@@ -287,7 +314,7 @@ fun AutomationsTasksScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .testTag("translation_input"),
-                            label = { Text("Enter text in Hindi, English, or Hinglish") },
+                            label = { Text("Hindi, English, or Hinglish text") },
                             maxLines = 3,
                         )
                         Button(
@@ -295,9 +322,10 @@ fun AutomationsTasksScreen(
                             enabled = automationState.translationInput.isNotBlank() && !automationState.isTranslating,
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .defaultMinSize(minHeight = 48.dp)
                                 .testTag("run_translation_button"),
                         ) {
-                            Text(if (automationState.isTranslating) "Translating..." else "Translate with NEXIO")
+                            Text(if (automationState.isTranslating) "Translating…" else "Translate")
                         }
                         if (automationState.translationOutput.isNotBlank()) {
                             Text(
@@ -321,7 +349,7 @@ fun AutomationsTasksScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Icon(Icons.Rounded.Code, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                            Text("Coding & Dev Assistant", style = MaterialTheme.typography.titleMedium)
+                            Text("Dev Assistant", style = MaterialTheme.typography.titleMedium)
                         }
                         OutlinedTextField(
                             value = automationState.codingPrompt,
@@ -329,7 +357,7 @@ fun AutomationsTasksScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .testTag("coding_prompt_input"),
-                            label = { Text("Ask Kotlin, Jetpack Compose, or architecture question") },
+                            label = { Text("Ask a Kotlin or Android question") },
                             maxLines = 3,
                         )
                         Button(
@@ -337,9 +365,10 @@ fun AutomationsTasksScreen(
                             enabled = automationState.codingPrompt.isNotBlank() && !automationState.isCodingBusy,
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .defaultMinSize(minHeight = 48.dp)
                                 .testTag("run_coding_button"),
                         ) {
-                            Text(if (automationState.isCodingBusy) "Analyzing..." else "Ask Dev Assistant")
+                            Text(if (automationState.isCodingBusy) "Thinking…" else "Ask Dev Assistant")
                         }
                         if (automationState.codingOutput.isNotBlank()) {
                             Text(
@@ -351,10 +380,10 @@ fun AutomationsTasksScreen(
                 }
             }
 
-            // SECTION 3: Long-Running Multi-Step Agent Tasks (Pro Gated via EntitlementManager)
+            // SECTION 3: Multi-Step Agent Tasks (Pro Gated via EntitlementManager)
             item {
                 NexioSectionHeader(
-                    title = "3. Multi-Step Agent Tasks",
+                    title = "3. Multi-Step Agent",
                     subtitle = "Understand → Plan → Ask Permission → Execute → Verify → Report",
                 )
             }
@@ -387,20 +416,22 @@ fun AutomationsTasksScreen(
                                         tint = nexioColors.violetGlow,
                                     )
                                     Text(
-                                        text = "Pro Tier Gate Active (Free Mode)",
+                                        text = "Pro Tier Required",
                                         style = MaterialTheme.typography.titleMedium,
                                     )
                                 }
                                 Text(
-                                    text = "Multi-step agent queues are gated through EntitlementManager. Enable \"Preview Pro Gate Unlock\" in Settings to test the full pipeline without billing or ads.",
+                                    text = "Enable Pro Preview in Settings to test multi-step checkpointed agent tasks (Zero Ads).",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                                 OutlinedButton(
                                     onClick = onOpenSettingsApi,
-                                    modifier = Modifier.testTag("agent_pro_gate_settings_btn"),
+                                    modifier = Modifier
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .testTag("agent_pro_gate_settings_btn"),
                                 ) {
-                                    Text("Open Settings & Entitlements")
+                                    Text("Open Settings")
                                 }
                             } else {
                                 OutlinedTextField(
@@ -409,7 +440,7 @@ fun AutomationsTasksScreen(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .testTag("agent_goal_input"),
-                                    label = { Text("Enter multi-step goal (e.g., Plan weekly sprint)") },
+                                    label = { Text("Enter goal (e.g. Scroll down and tap Settings)") },
                                     singleLine = true,
                                 )
                                 Button(
@@ -420,6 +451,7 @@ fun AutomationsTasksScreen(
                                     enabled = taskGoalInput.isNotBlank(),
                                     modifier = Modifier
                                         .fillMaxWidth()
+                                        .defaultMinSize(minHeight = 48.dp)
                                         .testTag("agent_enqueue_button"),
                                 ) {
                                     Icon(
@@ -428,7 +460,7 @@ fun AutomationsTasksScreen(
                                         modifier = Modifier.size(18.dp),
                                     )
                                     Spacer(modifier = Modifier.size(8.dp))
-                                    Text("Queue Multi-Step Agent Task")
+                                    Text("Queue Agent Task")
                                 }
                             }
                         }
@@ -441,6 +473,7 @@ fun AutomationsTasksScreen(
                     AgentTaskCard(
                         task = task,
                         onApprovePermission = { onApproveTaskPermission(task.id) },
+                        onRejectPermission = { onRejectTaskPermission(task.id) },
                         onPause = { onPauseTask(task.id) },
                         onResume = { onResumeTask(task.id) },
                         onStop = { onStopTask(task.id) },
@@ -452,8 +485,8 @@ fun AutomationsTasksScreen(
             // SECTION 4: YouTube, Instagram, WhatsApp/Telegram Modules
             item {
                 NexioSectionHeader(
-                    title = "4. Ecosystem Modules",
-                    subtitle = "YouTube, Instagram, WhatsApp & Telegram (Official APIs + User Confirmation)",
+                    title = "4. App Connectors",
+                    subtitle = "Official APIs & intents with confirmation",
                 )
             }
 
@@ -489,30 +522,108 @@ fun AutomationsTasksScreen(
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary,
                         )
-                        if (slot.lastConfirmedDraft != null) {
+
+                        if (ecosystemUnlocked) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                EcosystemActionPreset.forPlatform(slot.platform).forEach { preset ->
+                                    FilterChip(
+                                        selected = slot.selectedPreset == preset,
+                                        onClick = { onSelectEcosystemPreset(slot.platform, preset) },
+                                        label = { Text(preset.label) },
+                                        modifier = Modifier.testTag("ecosystem_preset_${preset.name.lowercase()}"),
+                                    )
+                                }
+                            }
+                            OutlinedTextField(
+                                value = slot.topicInput,
+                                onValueChange = { onUpdateEcosystemTopic(slot.platform, it) },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("ecosystem_topic_${slot.platform.name.lowercase()}"),
+                                label = {
+                                    Text(
+                                        when (slot.platform) {
+                                            EcosystemPlatform.YOUTUBE -> "Topic, notes, @channel, or YouTube URL"
+                                            EcosystemPlatform.INSTAGRAM -> "Reel / post topic or creator checklist goal"
+                                            EcosystemPlatform.WHATSAPP_TELEGRAM -> "Message context or reply goal"
+                                        },
+                                    )
+                                },
+                                singleLine = true,
+                            )
+                            if (slot.preparedDraft.isNotBlank()) {
+                                OutlinedTextField(
+                                    value = slot.preparedDraft,
+                                    onValueChange = { onUpdateEcosystemDraft(slot.platform, it) },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("ecosystem_draft_${slot.platform.name.lowercase()}"),
+                                    label = { Text("Review & edit draft before opening") },
+                                    maxLines = 4,
+                                )
+                            }
+                        }
+
+                        if (!slot.errorNote.isNullOrBlank()) {
+                            Surface(
+                                shape = MaterialTheme.shapes.medium,
+                                color = nexioColors.warning.copy(alpha = 0.12f),
+                                border = BorderStroke(1.dp, nexioColors.warning.copy(alpha = 0.4f)),
+                            ) {
+                                Text(
+                                    text = slot.errorNote,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = nexioColors.warning,
+                                    modifier = Modifier.padding(10.dp),
+                                )
+                            }
+                        }
+
+                        if (!slot.lastConfirmedDraft.isNullOrBlank()) {
                             Text(
                                 text = slot.lastConfirmedDraft,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = nexioColors.success,
                             )
                         }
-                        OutlinedButton(
-                            onClick = {
-                                if (ecosystemUnlocked) {
-                                    onRequestEcosystemConfirm(slot.platform)
-                                } else {
-                                    onOpenSettingsApi()
-                                }
-                            },
-                            modifier = Modifier.testTag("ecosystem_btn_${slot.platform.name.lowercase()}"),
+
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Text(
-                                if (ecosystemUnlocked) {
-                                    "Confirm Action Slot"
-                                } else {
-                                    "Pro Gated · Open Entitlements"
-                                },
-                            )
+                            if (ecosystemUnlocked) {
+                                OutlinedButton(
+                                    onClick = { onGenerateEcosystemDraft(slot.platform) },
+                                    enabled = !slot.isGeneratingDraft,
+                                    modifier = Modifier
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .testTag("ecosystem_gen_${slot.platform.name.lowercase()}"),
+                                ) {
+                                    Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.size(6.dp))
+                                    Text(if (slot.isGeneratingDraft) "Drafting…" else "Draft with NEXIO")
+                                }
+                                Button(
+                                    onClick = { onRequestEcosystemConfirm(slot.platform) },
+                                    modifier = Modifier
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .testTag("ecosystem_btn_${slot.platform.name.lowercase()}"),
+                                ) {
+                                    Text("Review & Open")
+                                }
+                            } else {
+                                OutlinedButton(
+                                    onClick = onOpenSettingsApi,
+                                    modifier = Modifier
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .testTag("ecosystem_btn_${slot.platform.name.lowercase()}"),
+                                ) {
+                                    Text("Pro • Open Settings")
+                                }
+                            }
                         }
                     }
                 }
@@ -525,6 +636,7 @@ fun AutomationsTasksScreen(
 private fun AgentTaskCard(
     task: AgentTask,
     onApprovePermission: () -> Unit,
+    onRejectPermission: () -> Unit,
     onPause: () -> Unit,
     onResume: () -> Unit,
     onStop: () -> Unit,
@@ -537,6 +649,7 @@ private fun AgentTaskCard(
         accentBorder = when (task.status) {
             AgentTaskStatus.AWAITING_PERMISSION -> nexioColors.warning.copy(alpha = 0.65f)
             AgentTaskStatus.COMPLETED -> nexioColors.success.copy(alpha = 0.55f)
+            AgentTaskStatus.FAILED -> MaterialTheme.colorScheme.error.copy(alpha = 0.6f)
             else -> nexioColors.cyanGlow.copy(alpha = 0.45f)
         },
     ) {
@@ -559,10 +672,17 @@ private fun AgentTaskCard(
                     Text(
                         text = "Stage ${task.currentStage.order}/6: ${task.currentStage.label} · ${task.status.label}",
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary,
+                        color = when (task.status) {
+                            AgentTaskStatus.FAILED -> MaterialTheme.colorScheme.error
+                            AgentTaskStatus.COMPLETED -> nexioColors.success
+                            else -> MaterialTheme.colorScheme.primary
+                        },
                     )
                 }
-                IconButton(onClick = onRemove) {
+                IconButton(
+                    onClick = onRemove,
+                    modifier = Modifier.size(48.dp),
+                ) {
                     Icon(
                         imageVector = Icons.Rounded.DeleteOutline,
                         contentDescription = "Remove task",
@@ -577,12 +697,37 @@ private fun AgentTaskCard(
 
             if (task.planSteps.isNotEmpty()) {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    task.planSteps.forEach { step ->
+                    task.planSteps.forEachIndexed { idx, step ->
+                        val stepOutcome = task.stepResults.firstOrNull { it.stepIndex == idx }
+                        val prefix = when {
+                            stepOutcome?.verified == true -> "✓ "
+                            stepOutcome != null && !stepOutcome.verified -> "⚠ "
+                            idx < task.executedStepsCount -> "✓ "
+                            else -> ""
+                        }
+                        val stepColor = when {
+                            stepOutcome?.verified == true || (stepOutcome == null && idx < task.executedStepsCount) ->
+                                nexioColors.success
+                            stepOutcome != null && !stepOutcome.verified ->
+                                MaterialTheme.colorScheme.error
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                        }
                         Text(
-                            text = step,
+                            text = "$prefix$step",
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = stepColor,
                         )
+                        if (stepOutcome != null) {
+                            Text(
+                                text = "   ↳ ${stepOutcome.verificationDetail}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (stepOutcome.verified) {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                } else {
+                                    MaterialTheme.colorScheme.error
+                                },
+                            )
+                        }
                     }
                 }
             }
@@ -612,11 +757,23 @@ private fun AgentTaskCard(
                                 style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
                             )
                         }
-                        Button(
-                            onClick = onApprovePermission,
-                            modifier = Modifier.testTag("agent_approve_button"),
-                        ) {
-                            Text("Approve & Execute")
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = onApprovePermission,
+                                modifier = Modifier
+                                    .defaultMinSize(minHeight = 48.dp)
+                                    .testTag("agent_approve_button"),
+                            ) {
+                                Text("Approve & Execute")
+                            }
+                            OutlinedButton(
+                                onClick = onRejectPermission,
+                                modifier = Modifier
+                                    .defaultMinSize(minHeight = 48.dp)
+                                    .testTag("agent_decline_button"),
+                            ) {
+                                Text("Decline")
+                            }
                         }
                     }
                 }
@@ -634,19 +791,27 @@ private fun AgentTaskCard(
                 Text(
                     text = "Report: ${task.finalReport}",
                     style = MaterialTheme.typography.bodyMedium,
-                    color = nexioColors.success,
+                    color = if (task.status == AgentTaskStatus.FAILED) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        nexioColors.success
+                    },
                 )
             }
 
-            // Queue controls: Pause / Resume / Stop
-            if (task.status != AgentTaskStatus.COMPLETED && task.status != AgentTaskStatus.STOPPED) {
+            if (task.status != AgentTaskStatus.COMPLETED &&
+                task.status != AgentTaskStatus.STOPPED &&
+                task.status != AgentTaskStatus.FAILED
+            ) {
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     if (task.status == AgentTaskStatus.PAUSED) {
                         OutlinedButton(
                             onClick = onResume,
-                            modifier = Modifier.testTag("agent_resume_button"),
+                            modifier = Modifier
+                                .defaultMinSize(minHeight = 48.dp)
+                                .testTag("agent_resume_button"),
                         ) {
                             Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.size(4.dp))
@@ -655,7 +820,9 @@ private fun AgentTaskCard(
                     } else {
                         OutlinedButton(
                             onClick = onPause,
-                            modifier = Modifier.testTag("agent_pause_button"),
+                            modifier = Modifier
+                                .defaultMinSize(minHeight = 48.dp)
+                                .testTag("agent_pause_button"),
                         ) {
                             Icon(Icons.Rounded.Pause, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.size(4.dp))
@@ -664,7 +831,9 @@ private fun AgentTaskCard(
                     }
                     OutlinedButton(
                         onClick = onStop,
-                        modifier = Modifier.testTag("agent_stop_button"),
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("agent_stop_button"),
                     ) {
                         Icon(Icons.Rounded.Stop, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.size(4.dp))

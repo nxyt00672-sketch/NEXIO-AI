@@ -33,6 +33,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -60,6 +61,8 @@ import androidx.compose.ui.unit.dp
 import com.example.core.ai.AiError
 import com.example.core.ai.ConnectionStatus
 import com.example.core.ai.ConnectionUiState
+import com.example.core.architecture.NexioRolloutPlan
+import com.example.core.architecture.RolloutPhase
 import com.example.core.entitlement.EntitlementState
 import com.example.core.entitlement.FeatureGate
 import com.example.ui.components.ConnectionStatusPill
@@ -107,7 +110,7 @@ fun SettingsApiScreen(
         ) {
             item {
                 Text(
-                    text = "Settings & Gemini API",
+                    text = "Settings",
                     style = MaterialTheme.typography.headlineSmall,
                     color = MaterialTheme.colorScheme.onBackground,
                 )
@@ -131,13 +134,24 @@ fun SettingsApiScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            ConnectionStatusPill(status = connectionState.status)
+                            ConnectionStatusPill(
+                                status = connectionState.status,
+                                isNetworkAvailable = connectionState.isNetworkAvailable,
+                            )
                             if (isChecking) {
                                 CircularProgressIndicator(
                                     modifier = Modifier.size(20.dp),
                                     strokeWidth = 2.5.dp,
                                 )
                             }
+                        }
+
+                        if (isChecking) {
+                            LinearProgressIndicator(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("settings_connection_progress"),
+                            )
                         }
 
                         ConnectionStatusDetails(connectionState = connectionState)
@@ -167,8 +181,8 @@ fun SettingsApiScreen(
             // 2. User Gemini API Key Vault Form
             item {
                 NexioSectionHeader(
-                    title = "Personal Gemini API Key",
-                    subtitle = "Encrypted locally with Android Keystore. Never embedded in the APK.",
+                    title = "Gemini API Key",
+                    subtitle = "Encrypted on-device via Keystore · Never bundled",
                 )
             }
 
@@ -187,9 +201,9 @@ fun SettingsApiScreen(
                             label = {
                                 Text(
                                     if (connectionState.hasKeyStored) {
-                                        "Paste new Gemini API key to replace"
+                                        "Replace Gemini API key"
                                     } else {
-                                        "Paste Google Gemini API key"
+                                        "Paste Gemini API key"
                                     },
                                 )
                             },
@@ -232,8 +246,8 @@ fun SettingsApiScreen(
                             keyboardActions = KeyboardActions(
                                 onDone = {
                                     focusManager.clearFocus()
-                                    if (apiKeyInput.isNotBlank()) {
-                                        onSaveAndTestKey(apiKeyInput)
+                                    onSaveAndTestKey(apiKeyInput)
+                                    if (apiKeyInput.trim().length >= 16) {
                                         apiKeyInput = ""
                                     }
                                 },
@@ -252,17 +266,17 @@ fun SettingsApiScreen(
                                         apiKeyInput = ""
                                     }
                                 },
-                                enabled = apiKeyInput.isNotBlank() && !isChecking,
+                                enabled = !isChecking,
                                 modifier = Modifier
                                     .weight(1f)
                                     .testTag("save_test_api_key_button"),
                             ) {
-                                Text("Save & Test Key")
+                                Text(if (isChecking) "Testing Key…" else "Save & Test Key")
                             }
 
                             OutlinedButton(
                                 onClick = onTestConnection,
-                                enabled = connectionState.hasKeyStored && !isChecking,
+                                enabled = !isChecking,
                                 modifier = Modifier.testTag("test_connection_button"),
                             ) {
                                 Icon(
@@ -271,7 +285,7 @@ fun SettingsApiScreen(
                                     modifier = Modifier.size(18.dp),
                                 )
                                 Spacer(modifier = Modifier.size(6.dp))
-                                Text("Test")
+                                Text(if (isChecking) "Testing…" else "Test")
                             }
                         }
 
@@ -297,7 +311,7 @@ fun SettingsApiScreen(
                                 )
                                 Spacer(modifier = Modifier.size(8.dp))
                                 Text(
-                                    text = "Remove Saved Key",
+                                    text = "Remove Key",
                                     color = MaterialTheme.colorScheme.error,
                                 )
                             }
@@ -309,8 +323,8 @@ fun SettingsApiScreen(
             // 3. Model Selection & Provider Architecture
             item {
                 NexioSectionHeader(
-                    title = "AI Provider & Model",
-                    subtitle = "Provider: ${connectionState.providerName} (extensible provider interface)",
+                    title = "AI Model",
+                    subtitle = "Provider: ${connectionState.providerName}",
                 )
             }
 
@@ -350,8 +364,8 @@ fun SettingsApiScreen(
             // 4. Theme Controller & Brand Intro
             item {
                 NexioSectionHeader(
-                    title = "Appearance & Brand Intro",
-                    subtitle = "Switch seamlessly between System, Light, and Dark modes",
+                    title = "Appearance",
+                    subtitle = "Theme & brand intro",
                 )
             }
 
@@ -392,7 +406,7 @@ fun SettingsApiScreen(
                                 modifier = Modifier.size(18.dp),
                             )
                             Spacer(modifier = Modifier.size(8.dp))
-                            Text("Replay 5s Animated Brand Intro")
+                            Text("Replay Brand Intro")
                         }
                     }
                 }
@@ -401,8 +415,8 @@ fun SettingsApiScreen(
             // 5. Entitlement Base (Free vs Pro, Zero Ads, Zero Payment Gateways)
             item {
                 NexioSectionHeader(
-                    title = "Entitlement & Privacy",
-                    subtitle = "Zero ads, zero tracking, and no payment gateway in this foundation",
+                    title = "Plan & Privacy",
+                    subtitle = "Zero ads · No payment gateways",
                 )
             }
 
@@ -460,11 +474,11 @@ fun SettingsApiScreen(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "Preview Pro Gate Unlock",
+                                    text = "Pro Preview",
                                     style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
                                 )
                                 Text(
-                                    text = "Foundation toggle to test Pro UI states (no billing)",
+                                    text = "Unlock Pro modules locally (no billing)",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -474,6 +488,52 @@ fun SettingsApiScreen(
                                 onCheckedChange = onToggleProPreview,
                                 modifier = Modifier.testTag("pro_preview_switch"),
                             )
+                        }
+                    }
+                }
+            }
+
+            // 6. Strict Rollout Order & On-Device Thermal Budget
+            item {
+                val rollout = remember(connectionState) { NexioRolloutPlan.evaluate(connectionState) }
+                NexioSectionHeader(
+                    title = "Rollout & Budget",
+                    subtitle = rollout.budget.label,
+                )
+            }
+
+            item {
+                val rollout = remember(connectionState) { NexioRolloutPlan.evaluate(connectionState) }
+                NexioGlassCard {
+                    Column(
+                        modifier = Modifier.padding(18.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        RolloutPhase.entries.forEach { phase ->
+                            val statusText = when (phase) {
+                                RolloutPhase.PHASE_1_API_AND_CHAT ->
+                                    if (rollout.phase1ApiAndChatReady) "ACTIVE · CONNECTED" else "PRIORITY 1 · SETUP KEY"
+                                RolloutPhase.PHASE_2_LIVE_CONVERSATION ->
+                                    if (rollout.phase2LiveConversationReady) "READY · RECONNECT GUARD ON" else "WAITING ON PHASE 1"
+                                RolloutPhase.PHASE_3_OWNER_VOICE_AND_MODULES ->
+                                    "MODULAR SLOTS (OM VOICE → SCREEN → 3D)"
+                            }
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = phase.title,
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                )
+                                Text(
+                                    text = phase.summary,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Text(
+                                    text = statusText,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                            }
                         }
                     }
                 }
@@ -496,21 +556,21 @@ private fun ConnectionStatusDetails(connectionState: ConnectionUiState) {
     when (val status = connectionState.status) {
         is ConnectionStatus.NotConfigured -> {
             Text(
-                text = "Paste your own Gemini API key below. Your key stays encrypted on this device and authenticates requests directly via header.",
+                text = "Paste your personal Gemini API key below. Stored encrypted on-device.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
         is ConnectionStatus.ConfiguredUnverified -> {
             Text(
-                text = "Key is securely stored. Tap Test to verify live connectivity and quota with Gemini.",
+                text = "Key saved locally. Tap Test to verify connection.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
         is ConnectionStatus.Checking -> {
             Text(
-                text = "Running resilient health check with timeout & backoff protection...",
+                text = "Verifying Gemini connection…",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -518,25 +578,44 @@ private fun ConnectionStatusDetails(connectionState: ConnectionUiState) {
         is ConnectionStatus.Connected -> {
             val modelsCount = connectionState.discoveredRemoteModels.size
             Text(
-                text = "Healthy connection to ${status.activeModel} (${status.latencyMs} ms). " +
-                    if (modelsCount > 0) "$modelsCount Gemini models reachable." else "",
+                text = "Connected to ${status.activeModel} (${status.latencyMs} ms)" +
+                    if (modelsCount > 0) " · $modelsCount models available." else ".",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurface,
             )
         }
         is ConnectionStatus.DegradedOrError -> {
-            val hint = when (status.error) {
-                is AiError.InvalidApiKey -> "Check that your key was copied cleanly from Google AI Studio."
-                is AiError.QuotaExceeded -> "Quota exhausted for this key's project."
-                is AiError.RateLimited -> "Temporary rate limit; retry safely in a moment."
-                is AiError.Timeout, is AiError.NetworkUnavailable -> "Check network connectivity and retry."
-                else -> "Connection manager remains active and isolated."
+            val (categoryLabel, hint) = when (val err = status.error) {
+                is AiError.MissingApiKey ->
+                    "Missing / Empty Key" to "Paste your Gemini API key above. Stored key (if any) remains safe."
+                is AiError.InvalidApiKey ->
+                    "Invalid / Unauthorized Key" to "Check your key in Google AI Studio. Previous saved key stays safe unless cleared."
+                is AiError.ClientError ->
+                    (if (err.statusCode == 404) "Model Not Found" else "Model / Request Error") to
+                        "NEXIO automatically falls back to Gemini 4 Hydrogen or 3.8 Flash if needed."
+                is AiError.QuotaExceeded ->
+                    "Quota Exceeded" to "Project quota reached in Google AI Studio. Saved key stays intact."
+                is AiError.RateLimited ->
+                    "Rate Limit Reached" to "Too many requests briefly. Tap Test again shortly."
+                is AiError.Timeout, is AiError.NetworkUnavailable ->
+                    "Network / Timeout Error" to "Check internet connectivity and tap Test to retry."
+                is AiError.ServerError ->
+                    "Gemini Service Busy" to "Temporary server issue. Retry cleanly in a moment."
+                is AiError.ParseError ->
+                    "Unexpected Response" to "Connection preserved safely."
             }
-            Text(
-                text = "${status.error.message} $hint",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.error,
-            )
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = categoryLabel,
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.error,
+                )
+                Text(
+                    text = "${status.error.message} $hint",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+            }
         }
     }
 

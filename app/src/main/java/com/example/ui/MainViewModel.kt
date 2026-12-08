@@ -12,6 +12,8 @@ import com.example.modules.character.CharacterModule
 import com.example.modules.character.CharacterState
 import com.example.modules.chat.ChatModule
 import com.example.modules.chat.ChatUiState
+import com.example.modules.ownervoice.OwnerVoiceModule
+import com.example.modules.ownervoice.OwnerVoiceState
 import com.example.modules.taskagent.TaskAgentModule
 import com.example.modules.taskagent.TaskAgentUiState
 import com.example.modules.voice.VoiceModule
@@ -29,6 +31,7 @@ class MainViewModel(
     private val entitlementManager: EntitlementManager,
     val chatModule: ChatModule,
     val voiceModule: VoiceModule,
+    val ownerVoiceModule: OwnerVoiceModule,
     val characterModule: CharacterModule,
     val automationModule: AutomationModule,
     val taskAgentModule: TaskAgentModule,
@@ -39,6 +42,7 @@ class MainViewModel(
     val entitlementState: StateFlow<EntitlementState> = entitlementManager.state
     val chatState: StateFlow<ChatUiState> = chatModule.state
     val voiceState: StateFlow<VoiceUiState> = voiceModule.state
+    val ownerVoiceState: StateFlow<OwnerVoiceState> = ownerVoiceModule.state
     val characterState: StateFlow<CharacterState> = characterModule.state
     val automationState: StateFlow<AutomationUiState> = automationModule.state
     val taskAgentState: StateFlow<TaskAgentUiState> = taskAgentModule.state
@@ -70,6 +74,7 @@ class MainViewModel(
         private val entitlementManager: EntitlementManager,
         private val chatModule: ChatModule,
         private val voiceModule: VoiceModule,
+        private val ownerVoiceModule: OwnerVoiceModule,
         private val characterModule: CharacterModule,
         private val automationModule: AutomationModule,
         private val taskAgentModule: TaskAgentModule,
@@ -82,6 +87,7 @@ class MainViewModel(
                 entitlementManager = entitlementManager,
                 chatModule = chatModule,
                 voiceModule = voiceModule,
+                ownerVoiceModule = ownerVoiceModule,
                 characterModule = characterModule,
                 automationModule = automationModule,
                 taskAgentModule = taskAgentModule,

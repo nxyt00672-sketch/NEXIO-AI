@@ -2,6 +2,9 @@ package com.example.core.ai
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import com.example.core.security.ApiKeyStore
 import com.example.core.security.StoredKeyMetadata
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -34,6 +37,7 @@ data class ConnectionUiState(
     val providerId: AiProviderId = AiProviderId.GEMINI,
     val providerName: String = AiProviderId.GEMINI.displayName,
     val status: ConnectionStatus = ConnectionStatus.NotConfigured,
+    val isNetworkAvailable: Boolean = true,
     val selectedModelId: String = DEFAULT_MODEL_ID,
     val supportedModels: List<AiModelOption> = emptyList(),
     val discoveredRemoteModels: List<String> = emptyList(),
@@ -42,27 +46,31 @@ data class ConnectionUiState(
     val lastCheckedAtMillis: Long? = null,
     val totalHealthChecks: Int = 0,
     val successfulChecks: Int = 0,
+    val reconnectAttempts: Int = 0,
 ) {
-    val isReady: Boolean get() = status is ConnectionStatus.Connected
+    val isReady: Boolean get() = status is ConnectionStatus.Connected && isNetworkAvailable
     val hasKeyStored: Boolean get() = keyMetadata != null
+    val isStableForLiveSession: Boolean get() = status is ConnectionStatus.Connected && isNetworkAvailable
 
     companion object {
-        const val DEFAULT_MODEL_ID = "gemini-2.5-flash"
+        const val DEFAULT_MODEL_ID = "gemini-4-hydrogen"
+        const val FALLBACK_MODEL_ID = "gemini-3.8-flash"
     }
 }
 
 /**
  * Single centralized connection orchestrator for NEXIO AI.
- * Runs inside an isolated [SupervisorJob] scope so UI lifecycle cancellations or
- * feature errors never crash the core app or drop stored credentials.
+ * Runs inside an isolated [SupervisorJob] scope so UI lifecycle cancellations,
+ * offline transitions, or feature errors never crash the app or drop stored credentials.
  */
 class ConnectionManager(
     context: Context,
     private val keyStore: ApiKeyStore,
     private val provider: AiProvider = GeminiApiClient(),
 ) {
+    private val appContext: Context = context.applicationContext
     private val prefs: SharedPreferences =
-        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
         _state.update {
@@ -78,14 +86,22 @@ class ConnectionManager(
 
     private val managerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
     private var activeHealthJob: Job? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     private val _state = MutableStateFlow(buildInitialState())
     val state: StateFlow<ConnectionUiState> = _state.asStateFlow()
 
+    init {
+        registerLightweightNetworkMonitor()
+    }
+
     private fun buildInitialState(): ConnectionUiState {
         val providerKey = provider.providerId.id
-        val savedModel = prefs.getString(KEY_SELECTED_MODEL, ConnectionUiState.DEFAULT_MODEL_ID)
-            ?: ConnectionUiState.DEFAULT_MODEL_ID
+        val rawSavedModel = prefs.getString(KEY_SELECTED_MODEL, null)
+        val resolvedModel = resolveSelectedModel(rawSavedModel)
+        if (rawSavedModel != resolvedModel) {
+            prefs.edit().putString(KEY_SELECTED_MODEL, resolvedModel).apply()
+        }
         val metadata = keyStore.getKeyMetadata(providerKey)
         val initialStatus = if (metadata != null) {
             ConnectionStatus.ConfiguredUnverified
@@ -96,19 +112,106 @@ class ConnectionManager(
             providerId = provider.providerId,
             providerName = provider.providerId.displayName,
             status = initialStatus,
-            selectedModelId = savedModel,
+            isNetworkAvailable = querySystemNetworkAvailable(),
+            selectedModelId = resolvedModel,
             supportedModels = provider.supportedModels,
             keyMetadata = metadata,
         )
     }
 
+    private fun resolveSelectedModel(candidate: String?): String {
+        val trimmed = candidate?.trim().orEmpty()
+        val supportedIds = provider.supportedModels.map { it.id }
+        if (trimmed.isNotEmpty() && (supportedIds.isEmpty() || trimmed in supportedIds)) {
+            return trimmed
+        }
+        return supportedIds.firstOrNull() ?: ConnectionUiState.DEFAULT_MODEL_ID
+    }
+
+    private fun fallbackModelFor(unavailableModelId: String): String? {
+        val supportedIds = provider.supportedModels.map { it.id }
+        return supportedIds.firstOrNull { it != unavailableModelId }
+            ?: when (unavailableModelId) {
+                ConnectionUiState.DEFAULT_MODEL_ID -> ConnectionUiState.FALLBACK_MODEL_ID
+                else -> ConnectionUiState.DEFAULT_MODEL_ID
+            }
+    }
+
+    private fun querySystemNetworkAvailable(): Boolean {
+        val cm = runCatching {
+            appContext.getSystemService(ConnectivityManager::class.java)
+        }.getOrNull() ?: return true
+        return runCatching {
+            val active = cm.activeNetwork ?: return@runCatching false
+            val caps = cm.getNetworkCapabilities(active) ?: return@runCatching false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        }.getOrDefault(true)
+    }
+
+    private fun registerLightweightNetworkMonitor() {
+        val cm = runCatching {
+            appContext.getSystemService(ConnectivityManager::class.java)
+        }.getOrNull() ?: return
+
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                setNetworkAvailability(true)
+            }
+
+            override fun onLost(network: Network) {
+                setNetworkAvailability(querySystemNetworkAvailable())
+            }
+
+            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                val hasNet = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                setNetworkAvailability(hasNet)
+            }
+        }
+        runCatching {
+            cm.registerDefaultNetworkCallback(callback)
+            networkCallback = callback
+        }
+    }
+
+    fun release() {
+        activeHealthJob?.cancel()
+        activeHealthJob = null
+        val cb = networkCallback ?: return
+        networkCallback = null
+        val cm = runCatching {
+            appContext.getSystemService(ConnectivityManager::class.java)
+        }.getOrNull() ?: return
+        runCatching { cm.unregisterNetworkCallback(cb) }
+    }
+
+    fun setNetworkAvailability(available: Boolean) {
+        _state.update { current ->
+            if (!available && current.status is ConnectionStatus.Connected) {
+                current.copy(
+                    isNetworkAvailable = false,
+                    status = ConnectionStatus.DegradedOrError(
+                        AiError.NetworkUnavailable("Device offline. Saved API key intact — tap Retry when connected."),
+                    ),
+                )
+            } else {
+                current.copy(isNetworkAvailable = available)
+            }
+        }
+    }
+
     fun selectModel(modelId: String) {
-        prefs.edit().putString(KEY_SELECTED_MODEL, modelId).apply()
-        _state.update { it.copy(selectedModelId = modelId) }
+        val resolved = resolveSelectedModel(modelId)
+        prefs.edit().putString(KEY_SELECTED_MODEL, resolved).apply()
+        _state.update { it.copy(selectedModelId = resolved) }
     }
 
     fun saveApiKey(rawKey: String, testImmediately: Boolean = true): Result<StoredKeyMetadata> {
         val trimmed = rawKey.trim()
+        if (trimmed.isEmpty()) {
+            val error = AiError.MissingApiKey("No API key entered. Paste your personal Gemini API key above.")
+            _state.update { it.copy(status = ConnectionStatus.DegradedOrError(error)) }
+            return Result.failure(IllegalArgumentException(error.message))
+        }
         if (trimmed.length < 16) {
             val error = AiError.InvalidApiKey("Key looks too short. Paste a valid Gemini API key from Google AI Studio.")
             _state.update { it.copy(status = ConnectionStatus.DegradedOrError(error)) }
@@ -151,7 +254,22 @@ class ConnectionManager(
                 _state.update {
                     it.copy(
                         keyMetadata = null,
-                        status = ConnectionStatus.NotConfigured,
+                        status = ConnectionStatus.DegradedOrError(
+                            AiError.MissingApiKey("No API key saved yet. Paste your personal Gemini API key above."),
+                        ),
+                        lastCheckedAtMillis = System.currentTimeMillis(),
+                    )
+                }
+                return@launch
+            }
+            if (!_state.value.isNetworkAvailable && !querySystemNetworkAvailable()) {
+                _state.update {
+                    it.copy(
+                        isNetworkAvailable = false,
+                        status = ConnectionStatus.DegradedOrError(
+                            AiError.NetworkUnavailable("Device offline. Saved API key intact — reconnect and tap Test."),
+                        ),
+                        lastCheckedAtMillis = System.currentTimeMillis(),
                     )
                 }
                 return@launch
@@ -168,13 +286,19 @@ class ConnectionManager(
             when (val result = provider.checkHealth(apiKey, preferredModel)) {
                 is AiHealthResult.Healthy -> {
                     val now = System.currentTimeMillis()
+                    val syncedModel = result.activeModel.ifBlank { preferredModel }
+                    if (syncedModel != _state.value.selectedModelId) {
+                        prefs.edit().putString(KEY_SELECTED_MODEL, syncedModel).apply()
+                    }
                     _state.update {
                         it.copy(
                             status = ConnectionStatus.Connected(
-                                activeModel = result.activeModel,
+                                activeModel = syncedModel,
                                 latencyMs = result.latencyMs,
                                 verifiedAtMillis = now,
                             ),
+                            isNetworkAvailable = true,
+                            selectedModelId = syncedModel,
                             discoveredRemoteModels = result.availableModels,
                             lastLatencyMs = result.latencyMs,
                             lastCheckedAtMillis = now,
@@ -195,6 +319,74 @@ class ConnectionManager(
         }
     }
 
+    /**
+     * Phase 2 Live Conversation recovery helper: verifies or re-establishes Gemini health
+     * without dropping the user's encrypted API key or crashing the session.
+     */
+    suspend fun ensureConnectedOrRecover(): Boolean {
+        val current = _state.value
+        if (current.status is ConnectionStatus.Connected && current.isNetworkAvailable) return true
+        val apiKey = keyStore.getApiKey(provider.providerId.id)
+        if (apiKey.isNullOrBlank()) {
+            _state.update { it.copy(status = ConnectionStatus.NotConfigured) }
+            return false
+        }
+        if (!current.isNetworkAvailable && !querySystemNetworkAvailable()) {
+            _state.update {
+                it.copy(
+                    isNetworkAvailable = false,
+                    status = ConnectionStatus.DegradedOrError(
+                        AiError.NetworkUnavailable("Device offline. Saved API key intact — tap Retry when back online."),
+                    ),
+                )
+            }
+            return false
+        }
+
+        _state.update {
+            it.copy(
+                status = ConnectionStatus.Checking,
+                reconnectAttempts = it.reconnectAttempts + 1,
+                totalHealthChecks = it.totalHealthChecks + 1,
+            )
+        }
+
+        return when (val result = provider.checkHealth(apiKey, _state.value.selectedModelId)) {
+            is AiHealthResult.Healthy -> {
+                val now = System.currentTimeMillis()
+                val syncedModel = result.activeModel.ifBlank { _state.value.selectedModelId }
+                if (syncedModel != _state.value.selectedModelId) {
+                    prefs.edit().putString(KEY_SELECTED_MODEL, syncedModel).apply()
+                }
+                _state.update {
+                    it.copy(
+                        status = ConnectionStatus.Connected(
+                            activeModel = syncedModel,
+                            latencyMs = result.latencyMs,
+                            verifiedAtMillis = now,
+                        ),
+                        isNetworkAvailable = true,
+                        selectedModelId = syncedModel,
+                        discoveredRemoteModels = result.availableModels,
+                        lastLatencyMs = result.latencyMs,
+                        lastCheckedAtMillis = now,
+                        successfulChecks = it.successfulChecks + 1,
+                    )
+                }
+                true
+            }
+            is AiHealthResult.Failure -> {
+                _state.update {
+                    it.copy(
+                        status = ConnectionStatus.DegradedOrError(result.error),
+                        lastCheckedAtMillis = System.currentTimeMillis(),
+                    )
+                }
+                false
+            }
+        }
+    }
+
     suspend fun generateContent(
         prompt: String,
         systemInstruction: String? = null,
@@ -206,22 +398,66 @@ class ConnectionManager(
             _state.update { it.copy(status = ConnectionStatus.NotConfigured) }
             return AiGenerationResult.Failure(AiError.MissingApiKey())
         }
+        if (!_state.value.isNetworkAvailable) {
+            val offlineError = AiError.NetworkUnavailable(
+                "You are offline. Your saved API key is safe — reconnect and tap Retry.",
+            )
+            _state.update { it.copy(status = ConnectionStatus.DegradedOrError(offlineError)) }
+            return AiGenerationResult.Failure(offlineError)
+        }
         val model = _state.value.selectedModelId
-        val result = try {
+        var activeRequestModel = model
+        var result = try {
             provider.generateContent(
                 apiKey = apiKey,
                 request = AiGenerationRequest(
                     prompt = prompt,
-                    modelId = model,
+                    modelId = activeRequestModel,
                     systemInstruction = systemInstruction,
                     history = history,
                     maxOutputTokens = maxOutputTokens,
                 ),
             )
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
             AiGenerationResult.Failure(
                 AiError.NetworkUnavailable(e.message ?: "Unexpected error during Gemini request."),
             )
+        }
+
+        // Automatic fallback to a current supported default if the selected model is unavailable/retired (HTTP 404)
+        if (result is AiGenerationResult.Failure &&
+            result.error is AiError.ClientError &&
+            result.error.statusCode == 404
+        ) {
+            val fallbackModel = fallbackModelFor(activeRequestModel)
+            if (fallbackModel != null && fallbackModel != activeRequestModel) {
+                activeRequestModel = fallbackModel
+                val fallbackResult = try {
+                    provider.generateContent(
+                        apiKey = apiKey,
+                        request = AiGenerationRequest(
+                            prompt = prompt,
+                            modelId = activeRequestModel,
+                            systemInstruction = systemInstruction,
+                            history = history,
+                            maxOutputTokens = maxOutputTokens,
+                        ),
+                    )
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (e: Exception) {
+                    AiGenerationResult.Failure(
+                        AiError.NetworkUnavailable(e.message ?: "Unexpected error during Gemini fallback request."),
+                    )
+                }
+                if (fallbackResult is AiGenerationResult.Success) {
+                    prefs.edit().putString(KEY_SELECTED_MODEL, activeRequestModel).apply()
+                    _state.update { it.copy(selectedModelId = activeRequestModel) }
+                }
+                result = fallbackResult
+            }
         }
 
         when (result) {
@@ -234,13 +470,27 @@ class ConnectionManager(
                             latencyMs = result.latencyMs,
                             verifiedAtMillis = now,
                         ),
+                        isNetworkAvailable = true,
                         lastLatencyMs = result.latencyMs,
                         lastCheckedAtMillis = now,
                     )
                 }
             }
             is AiGenerationResult.Failure -> {
-                _state.update { it.copy(status = ConnectionStatus.DegradedOrError(result.error)) }
+                val shouldUpdateConnectionStatus = when (result.error) {
+                    is AiError.MissingApiKey,
+                    is AiError.InvalidApiKey,
+                    is AiError.QuotaExceeded -> true
+                    is AiError.NetworkUnavailable -> true
+                    is AiError.ParseError,
+                    is AiError.ClientError -> false
+                    is AiError.Timeout,
+                    is AiError.RateLimited,
+                    is AiError.ServerError -> _state.value.status !is ConnectionStatus.Connected
+                }
+                if (shouldUpdateConnectionStatus) {
+                    _state.update { it.copy(status = ConnectionStatus.DegradedOrError(result.error)) }
+                }
             }
         }
         return result

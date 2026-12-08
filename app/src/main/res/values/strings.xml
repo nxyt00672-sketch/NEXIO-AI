@@ -8,4 +8,6 @@
     <string name="nav_assistant">Voice &amp; 3D</string>
     <string name="nav_automations">Tasks</string>
     <string name="nav_settings">Settings</string>
+    <string name="accessibility_service_label">NEXIO Screen Assistant</string>
+    <string name="accessibility_service_description">Reads on-screen context on demand (redacting passwords and sensitive fields) and runs user-confirmed taps, scrolls, or navigation actions.</string>
 </resources>

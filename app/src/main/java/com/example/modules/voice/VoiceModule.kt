@@ -8,16 +8,24 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import com.example.core.ai.AiConversationTurn
+import com.example.core.ai.AiError
 import com.example.core.ai.AiGenerationResult
+import com.example.core.ai.AiTurnRole
 import com.example.core.ai.ConnectionManager
+import com.example.core.ai.ConnectionStatus
 import com.example.modules.character.CharacterExpression
 import com.example.modules.character.CharacterGesture
 import com.example.modules.character.CharacterModule
+import com.example.modules.ownervoice.OwnerVoiceModule
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -35,33 +43,63 @@ enum class VoiceLanguage(
     ENGLISH("English (en-US)", "en-US"),
 }
 
+enum class LiveSessionPhase(val label: String) {
+    IDLE("Idle"),
+    CONNECTING("Connecting"),
+    LISTENING("Listening"),
+    THINKING("Thinking"),
+    SPEAKING("Speaking"),
+    RECONNECTING("Reconnecting"),
+    ERROR("Error"),
+}
+
+data class LiveTurn(
+    val id: String = UUID.randomUUID().toString(),
+    val role: AiTurnRole,
+    val text: String,
+    val timestampMillis: Long = System.currentTimeMillis(),
+)
+
 data class VoiceUiState(
     val isListening: Boolean = false,
     val isThinking: Boolean = false,
     val isSpeaking: Boolean = false,
+    val liveSessionActive: Boolean = false,
+    val sessionPhase: LiveSessionPhase = LiveSessionPhase.IDLE,
+    val reconnectAttempt: Int = 0,
+    val maxReconnectAttempts: Int = 3,
+    val continuousTurnMode: Boolean = true,
+    val liveTurns: List<LiveTurn> = emptyList(),
     val isRecognizerAvailable: Boolean = true,
     val hasMicPermission: Boolean = false,
     val ttsReady: Boolean = false,
     val autoSpeakReplies: Boolean = true,
     val wakeWordEnabled: Boolean = false,
-    val wakeWordNote: String = "Always-on \"Hello NEXIO\" wake word requires a dedicated on-device keyword model and an Android Foreground Microphone Service.",
+    val wakeWordNote: String = "Always-on \"Hello NEXIO\" requires an on-device keyword model and mic service.",
     val selectedLanguage: VoiceLanguage = VoiceLanguage.HINGLISH,
     val partialTranscript: String = "",
     val lastTranscript: String = "",
     val lastReply: String = "",
-    val statusNote: String = "Tap Start Listening to speak with NEXIO",
+    val statusNote: String = "Tap Start Live or Start Listening",
     val moduleError: String? = null,
 )
 
 /**
- * Isolated Voice Assistant module integrating Android SpeechRecognizer (STT),
- * TextToSpeech (TTS), "Hello NEXIO" wake-word placeholder state, and live
- * CharacterModule expression/lip-sync coordination.
+ * Isolated Phase 2 Voice & Live Conversation module integrating:
+ * - Resilient Live Conversation session state machine (Idle, Connecting, Listening, Thinking,
+ *   Speaking, Reconnecting, Error) with bounded exponential backoff recovery.
+ * - Explicit Start / Stop / Interrupt controls and multi-turn conversation memory.
+ * - Android SpeechRecognizer (STT), lazy TextToSpeech (TTS), "Hello NEXIO" wake-word slot,
+ *   and live CharacterModule expression/lip-sync coordination.
  */
 class VoiceModule(
     context: Context,
     private val connectionManager: ConnectionManager,
     private val characterModule: CharacterModule,
+    dispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
+    private val enablePlatformSpeechApis: Boolean = true,
+    private val reconnectBaseDelayMs: Long = 400L,
+    private val ownerVoiceModule: OwnerVoiceModule? = null,
 ) {
     private val appContext = context.applicationContext
 
@@ -72,31 +110,37 @@ class VoiceModule(
                 isListening = false,
                 isThinking = false,
                 isSpeaking = false,
+                liveSessionActive = false,
+                sessionPhase = LiveSessionPhase.ERROR,
                 moduleError = throwable.message ?: "VoiceModule recovered from an unexpected fault.",
             )
         }
     }
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + exceptionHandler)
+    private val scope = CoroutineScope(SupervisorJob() + dispatcher + exceptionHandler)
     private var activeQueryJob: Job? = null
+    private var liveConnectJob: Job? = null
+    private var rearmListeningJob: Job? = null
 
     private var speechRecognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
 
     private val _state = MutableStateFlow(
         VoiceUiState(
-            isRecognizerAvailable = runCatching {
-                SpeechRecognizer.isRecognitionAvailable(appContext)
-            }.getOrDefault(false),
+            isRecognizerAvailable = if (enablePlatformSpeechApis) {
+                runCatching { SpeechRecognizer.isRecognitionAvailable(appContext) }.getOrDefault(false)
+            } else {
+                false
+            },
         ),
     )
     val state: StateFlow<VoiceUiState> = _state.asStateFlow()
 
-    init {
-        initTextToSpeech()
-    }
+    private var ttsInitialized = false
 
-    private fun initTextToSpeech() {
+    private fun ensureTtsInitialized() {
+        if (!enablePlatformSpeechApis || ttsInitialized) return
+        ttsInitialized = true
         runCatching {
             tts = TextToSpeech(appContext) { status ->
                 val ready = status == TextToSpeech.SUCCESS
@@ -105,34 +149,156 @@ class VoiceModule(
                     tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                         override fun onStart(utteranceId: String?) {
                             scope.launch {
-                                _state.update { it.copy(isSpeaking = true, statusNote = "NEXIO is speaking...") }
+                                _state.update {
+                                    it.copy(
+                                        isSpeaking = true,
+                                        sessionPhase = LiveSessionPhase.SPEAKING,
+                                        statusNote = "NEXIO is speaking...",
+                                    )
+                                }
                                 characterModule.startLipSyncAnimation()
                             }
                         }
 
                         override fun onDone(utteranceId: String?) {
                             scope.launch {
-                                _state.update { it.copy(isSpeaking = false, statusNote = "Ready") }
-                                characterModule.stopLipSyncAnimation()
+                                handleSpeechPlaybackFinished(completedCleanly = true)
                             }
                         }
 
                         @Deprecated("Deprecated in Java")
                         override fun onError(utteranceId: String?) {
                             scope.launch {
-                                _state.update { it.copy(isSpeaking = false, statusNote = "Voice playback finished") }
-                                characterModule.stopLipSyncAnimation()
+                                handleSpeechPlaybackFinished(completedCleanly = false)
                             }
                         }
                     })
+                } else {
+                    runCatching { tts?.shutdown() }
+                    tts = null
+                    ttsInitialized = false
                 }
                 _state.update { it.copy(ttsReady = ready) }
+            }
+        }.onFailure {
+            tts = null
+            ttsInitialized = false
+        }
+    }
+
+    private fun handleSpeechPlaybackFinished(completedCleanly: Boolean) {
+        val current = _state.value
+        val nextExpr = if (current.liveSessionActive) {
+            CharacterExpression.LISTENING
+        } else {
+            CharacterExpression.FRIENDLY
+        }
+        characterModule.stopLipSyncAnimation(returnExpression = nextExpr)
+        if (current.liveSessionActive) {
+            _state.update {
+                it.copy(
+                    isSpeaking = false,
+                    sessionPhase = LiveSessionPhase.LISTENING,
+                    statusNote = if (completedCleanly) "Listening for next turn..." else "Voice playback finished. Listening...",
+                )
+            }
+            if (current.continuousTurnMode && current.hasMicPermission && current.isRecognizerAvailable && enablePlatformSpeechApis) {
+                scheduleRearmListening(delayMs = 350L)
+            }
+        } else {
+            _state.update {
+                it.copy(
+                    isSpeaking = false,
+                    sessionPhase = LiveSessionPhase.IDLE,
+                    statusNote = if (completedCleanly) "Ready" else "Voice playback finished",
+                )
+            }
+        }
+    }
+
+    private fun scheduleRearmListening(delayMs: Long) {
+        rearmListeningJob?.cancel()
+        rearmListeningJob = scope.launch {
+            delay(delayMs)
+            val snap = _state.value
+            if (snap.liveSessionActive &&
+                !snap.isThinking &&
+                !snap.isSpeaking &&
+                snap.hasMicPermission &&
+                snap.isRecognizerAvailable
+            ) {
+                startListeningInternal(fromLiveSession = true)
             }
         }
     }
 
     fun updateMicPermission(granted: Boolean) {
-        _state.update { it.copy(hasMicPermission = granted) }
+        val wasListening = _state.value.isListening
+        if (!granted) {
+            rearmListeningJob?.cancel()
+            rearmListeningJob = null
+            if (enablePlatformSpeechApis && wasListening) {
+                runCatching { speechRecognizer?.stopListening() }
+            }
+            if (wasListening) {
+                characterModule.setExpression(
+                    if (_state.value.liveSessionActive) CharacterExpression.LISTENING else CharacterExpression.FRIENDLY,
+                )
+            }
+        }
+        _state.update { current ->
+            current.copy(
+                hasMicPermission = granted,
+                isListening = if (granted) current.isListening else false,
+                partialTranscript = if (granted) current.partialTranscript else "",
+                statusNote = if (!granted && wasListening) {
+                    "Microphone permission revoked. Grant mic access to resume voice input."
+                } else {
+                    current.statusNote
+                },
+            )
+        }
+    }
+
+    /**
+     * Releases transient mic/TTS/listening resources when app enters background without
+     * losing conversation turns or the Gemini API connection.
+     */
+    fun onAppBackgrounded() {
+        liveConnectJob?.cancel()
+        liveConnectJob = null
+        activeQueryJob?.cancel()
+        activeQueryJob = null
+        rearmListeningJob?.cancel()
+        rearmListeningJob = null
+
+        if (enablePlatformSpeechApis) {
+            runCatching { speechRecognizer?.cancel() }
+            runCatching { tts?.stop() }
+        }
+        characterModule.stopLipSyncAnimation()
+
+        val hadLiveOrActive = _state.value.liveSessionActive ||
+            _state.value.isListening ||
+            _state.value.isThinking ||
+            _state.value.isSpeaking
+
+        _state.update { current ->
+            current.copy(
+                liveSessionActive = false,
+                sessionPhase = LiveSessionPhase.IDLE,
+                isListening = false,
+                isThinking = false,
+                isSpeaking = false,
+                reconnectAttempt = 0,
+                partialTranscript = "",
+                statusNote = if (hadLiveOrActive) {
+                    "Paused in background · Tap Start Live or Start Listening"
+                } else {
+                    current.statusNote
+                },
+            )
+        }
     }
 
     fun setLanguage(language: VoiceLanguage) {
@@ -142,6 +308,20 @@ class VoiceModule(
 
     fun setAutoSpeakReplies(enabled: Boolean) {
         _state.update { it.copy(autoSpeakReplies = enabled) }
+    }
+
+    fun setContinuousTurnMode(enabled: Boolean) {
+        _state.update { it.copy(continuousTurnMode = enabled) }
+    }
+
+    fun clearLiveHistory() {
+        _state.update {
+            it.copy(
+                liveTurns = emptyList(),
+                lastTranscript = "",
+                lastReply = "",
+            )
+        }
     }
 
     fun toggleWakeWordPlaceholder(enabled: Boolean) {
@@ -157,6 +337,142 @@ class VoiceModule(
         }
     }
 
+    /**
+     * Phase 2 Live Conversation entry point.
+     * Establishes or recovers the Gemini connection with bounded backoff before entering LISTENING.
+     */
+    fun startLiveSession() {
+        val current = _state.value
+        if (current.liveSessionActive &&
+            (current.sessionPhase == LiveSessionPhase.CONNECTING ||
+                current.sessionPhase == LiveSessionPhase.LISTENING ||
+                current.sessionPhase == LiveSessionPhase.THINKING ||
+                current.sessionPhase == LiveSessionPhase.SPEAKING ||
+                current.sessionPhase == LiveSessionPhase.RECONNECTING)
+        ) {
+            return
+        }
+
+        liveConnectJob?.cancel()
+        activeQueryJob?.cancel()
+        rearmListeningJob?.cancel()
+        stopSpeakingInternal(resetPhase = false)
+
+        characterModule.setExpression(CharacterExpression.THINKING)
+        _state.update {
+            it.copy(
+                liveSessionActive = true,
+                sessionPhase = LiveSessionPhase.CONNECTING,
+                reconnectAttempt = 0,
+                isListening = false,
+                isThinking = false,
+                isSpeaking = false,
+                moduleError = null,
+                statusNote = "Connecting Live NEXIO session...",
+            )
+        }
+
+        liveConnectJob = scope.launch {
+            try {
+                if (ensureLiveConnectionWithBackoff(contextLabel = "Live session")) {
+                    val snap = _state.value
+                    if (!snap.liveSessionActive) return@launch
+
+                    if (snap.hasMicPermission && snap.isRecognizerAvailable && enablePlatformSpeechApis) {
+                        startListeningInternal(fromLiveSession = true)
+                    } else {
+                        characterModule.setExpression(CharacterExpression.LISTENING)
+                        _state.update {
+                            it.copy(
+                                sessionPhase = LiveSessionPhase.LISTENING,
+                                reconnectAttempt = 0,
+                                statusNote = if (!it.hasMicPermission) {
+                                    "Live session ready. Grant mic permission or type a prompt below."
+                                } else {
+                                    "Live session connected. Ready for voice or typed prompts."
+                                },
+                            )
+                        }
+                    }
+                }
+            } catch (_: CancellationException) {
+                // Handled by stopLiveSession or caller cancellation
+            }
+        }
+    }
+
+    /**
+     * Interrupts any in-flight NEXIO response or TTS playback without tearing down the Live Session.
+     */
+    fun interruptAssistant() {
+        liveConnectJob?.cancel()
+        liveConnectJob = null
+        activeQueryJob?.cancel()
+        activeQueryJob = null
+        rearmListeningJob?.cancel()
+        rearmListeningJob = null
+        stopSpeakingInternal(resetPhase = false)
+
+        val current = _state.value
+        if (current.liveSessionActive) {
+            _state.update {
+                it.copy(
+                    isThinking = false,
+                    isSpeaking = false,
+                    reconnectAttempt = 0,
+                    sessionPhase = LiveSessionPhase.LISTENING,
+                    statusNote = "Interrupted. Listening for your next turn...",
+                )
+            }
+            if (current.hasMicPermission && current.isRecognizerAvailable && enablePlatformSpeechApis) {
+                startListeningInternal(fromLiveSession = true)
+            } else {
+                characterModule.setExpression(CharacterExpression.LISTENING)
+            }
+        } else {
+            characterModule.setExpression(CharacterExpression.FRIENDLY)
+            _state.update {
+                it.copy(
+                    isThinking = false,
+                    isSpeaking = false,
+                    sessionPhase = LiveSessionPhase.IDLE,
+                    statusNote = "Response interrupted.",
+                )
+            }
+        }
+    }
+
+    /**
+     * Cleanly terminates the active Live Conversation session, stopping mic & TTS safely.
+     */
+    fun stopLiveSession() {
+        liveConnectJob?.cancel()
+        liveConnectJob = null
+        activeQueryJob?.cancel()
+        activeQueryJob = null
+        rearmListeningJob?.cancel()
+        rearmListeningJob = null
+
+        if (enablePlatformSpeechApis) {
+            runCatching { speechRecognizer?.cancel() }
+        }
+        stopSpeakingInternal(resetPhase = false)
+        characterModule.setExpression(CharacterExpression.FRIENDLY)
+
+        _state.update {
+            it.copy(
+                liveSessionActive = false,
+                sessionPhase = LiveSessionPhase.IDLE,
+                isListening = false,
+                isThinking = false,
+                isSpeaking = false,
+                reconnectAttempt = 0,
+                partialTranscript = "",
+                statusNote = "Live conversation ended",
+            )
+        }
+    }
+
     fun toggleListening() {
         if (_state.value.isListening) {
             stopListening()
@@ -166,28 +482,39 @@ class VoiceModule(
     }
 
     fun startListening() {
+        startListeningInternal(fromLiveSession = _state.value.liveSessionActive)
+    }
+
+    private fun startListeningInternal(fromLiveSession: Boolean) {
+        if (_state.value.isListening) return
         if (!_state.value.hasMicPermission) {
             _state.update {
-                it.copy(statusNote = "Microphone permission is required before starting voice input.")
+                it.copy(
+                    sessionPhase = if (fromLiveSession) LiveSessionPhase.LISTENING else LiveSessionPhase.IDLE,
+                    statusNote = "Microphone permission is required before starting voice input.",
+                )
             }
             return
         }
 
-        val available = runCatching {
-            SpeechRecognizer.isRecognitionAvailable(appContext)
-        }.getOrDefault(false)
+        val available = if (enablePlatformSpeechApis) {
+            runCatching { SpeechRecognizer.isRecognitionAvailable(appContext) }.getOrDefault(false)
+        } else {
+            false
+        }
 
         if (!available) {
             _state.update {
                 it.copy(
                     isRecognizerAvailable = false,
+                    sessionPhase = if (fromLiveSession) LiveSessionPhase.LISTENING else LiveSessionPhase.IDLE,
                     statusNote = "On-device SpeechRecognizer service is unavailable on this device/emulator. Use text prompt fallback below.",
                 )
             }
             return
         }
 
-        stopSpeaking()
+        stopSpeakingInternal(resetPhase = false)
         runCatching {
             if (speechRecognizer == null) {
                 speechRecognizer = SpeechRecognizer.createSpeechRecognizer(appContext).apply {
@@ -205,6 +532,7 @@ class VoiceModule(
             _state.update {
                 it.copy(
                     isListening = true,
+                    sessionPhase = LiveSessionPhase.LISTENING,
                     partialTranscript = "",
                     statusNote = "Listening (${it.selectedLanguage.label})...",
                     moduleError = null,
@@ -214,6 +542,7 @@ class VoiceModule(
             _state.update {
                 it.copy(
                     isListening = false,
+                    sessionPhase = if (fromLiveSession) LiveSessionPhase.LISTENING else LiveSessionPhase.IDLE,
                     moduleError = err.message ?: "Unable to start speech recognizer.",
                 )
             }
@@ -221,21 +550,64 @@ class VoiceModule(
     }
 
     fun stopListening() {
-        runCatching { speechRecognizer?.stopListening() }
-        _state.update { it.copy(isListening = false, statusNote = "Stopped listening") }
-        characterModule.setExpression(CharacterExpression.FRIENDLY)
+        rearmListeningJob?.cancel()
+        if (enablePlatformSpeechApis) {
+            runCatching { speechRecognizer?.stopListening() }
+        }
+        val activeLive = _state.value.liveSessionActive
+        _state.update {
+            it.copy(
+                isListening = false,
+                sessionPhase = if (activeLive) LiveSessionPhase.LISTENING else LiveSessionPhase.IDLE,
+                statusNote = if (activeLive) "Mic paused · Live session ready" else "Stopped listening",
+            )
+        }
+        characterModule.setExpression(if (activeLive) CharacterExpression.LISTENING else CharacterExpression.FRIENDLY)
     }
 
-    fun submitVoicePrompt(transcript: String) {
+    fun evaluateVoiceFrame(samples: ShortArray): Boolean =
+        runCatching { ownerVoiceModule?.evaluateFrame(samples)?.passed ?: true }
+            .getOrDefault(true)
+
+    fun submitVoicePrompt(transcript: String, fromVoiceInput: Boolean = false) {
         val cleaned = transcript.trim()
         if (cleaned.isEmpty()) return
+        if (_state.value.isThinking && cleaned == _state.value.lastTranscript) return
+
+        if (fromVoiceInput) {
+            val allowed = runCatching { ownerVoiceModule?.shouldAllowSpokenPrompt() ?: true }
+                .getOrDefault(true)
+            if (!allowed) {
+                val activeLive = _state.value.liveSessionActive
+                characterModule.setExpression(if (activeLive) CharacterExpression.LISTENING else CharacterExpression.FRIENDLY)
+                _state.update {
+                    it.copy(
+                        isListening = false,
+                        isThinking = false,
+                        partialTranscript = "",
+                        sessionPhase = if (activeLive) LiveSessionPhase.LISTENING else LiveSessionPhase.IDLE,
+                        statusNote = "Om Guardian: non-owner / background audio dropped",
+                    )
+                }
+                return
+            }
+        }
 
         activeQueryJob?.cancel()
+        rearmListeningJob?.cancel()
+
+        val historySnapshot = _state.value.liveTurns
+            .takeLast(8)
+            .map { AiConversationTurn(role = it.role, text = it.text) }
+        val userTurn = LiveTurn(role = AiTurnRole.USER, text = cleaned)
+
         characterModule.setExpression(CharacterExpression.THINKING)
         _state.update {
             it.copy(
                 isListening = false,
                 isThinking = true,
+                sessionPhase = LiveSessionPhase.THINKING,
+                liveTurns = (it.liveTurns + userTurn).takeLast(16),
                 lastTranscript = cleaned,
                 partialTranscript = "",
                 statusNote = "NEXIO is thinking...",
@@ -244,59 +616,250 @@ class VoiceModule(
         }
 
         activeQueryJob = scope.launch {
-            val lang = _state.value.selectedLanguage
-            val sysPrompt =
-                "You are NEXIO, a warm voice assistant. Keep responses concise (2-4 spoken sentences) and natural for ${lang.label}."
-            when (
-                val result = connectionManager.generateContent(
+            try {
+                val lang = _state.value.selectedLanguage
+                val sysPrompt =
+                    "You are NEXIO, a warm live voice assistant. Keep responses concise (2-4 spoken sentences) and natural for ${lang.label}."
+
+                var result = connectionManager.generateContent(
                     prompt = cleaned,
                     systemInstruction = sysPrompt,
+                    history = historySnapshot,
                     maxOutputTokens = 320,
                 )
-            ) {
-                is AiGenerationResult.Success -> {
-                    _state.update {
-                        it.copy(
-                            isThinking = false,
-                            lastReply = result.text,
-                            statusNote = "Reply ready (${result.latencyMs} ms)",
+
+                // Phase 2 Live Conversation recovery: reconnect with backoff & automatically retry the interrupted turn
+                if (result is AiGenerationResult.Failure && result.error.retryable && _state.value.liveSessionActive) {
+                    val recovered = ensureLiveConnectionWithBackoff(contextLabel = "Live turn")
+                    if (recovered && _state.value.liveSessionActive) {
+                        _state.update {
+                            it.copy(
+                                sessionPhase = LiveSessionPhase.THINKING,
+                                reconnectAttempt = 0,
+                                statusNote = "Reconnected. Retrying response...",
+                            )
+                        }
+                        result = connectionManager.generateContent(
+                            prompt = cleaned,
+                            systemInstruction = sysPrompt,
+                            history = historySnapshot,
+                            maxOutputTokens = 320,
                         )
-                    }
-                    if (_state.value.autoSpeakReplies) {
-                        speakText(result.text)
-                    } else {
-                        characterModule.setExpression(CharacterExpression.FRIENDLY)
+                    } else if (!_state.value.liveSessionActive) {
+                        return@launch
                     }
                 }
-                is AiGenerationResult.Failure -> {
-                    characterModule.setExpression(CharacterExpression.ALERT)
-                    _state.update {
-                        it.copy(
-                            isThinking = false,
-                            statusNote = result.error.message,
-                        )
+
+                when (result) {
+                    is AiGenerationResult.Success -> {
+                        val modelTurn = LiveTurn(role = AiTurnRole.MODEL, text = result.text)
+                        val activeLive = _state.value.liveSessionActive
+                        _state.update {
+                            it.copy(
+                                isThinking = false,
+                                reconnectAttempt = 0,
+                                liveTurns = (it.liveTurns + modelTurn).takeLast(16),
+                                lastReply = result.text,
+                                statusNote = "Reply ready (${result.latencyMs} ms)",
+                            )
+                        }
+                        if (_state.value.autoSpeakReplies) {
+                            speakText(result.text)
+                        } else {
+                            _state.update {
+                                it.copy(
+                                    sessionPhase = if (activeLive) LiveSessionPhase.LISTENING else LiveSessionPhase.IDLE,
+                                )
+                            }
+                            characterModule.setExpression(
+                                if (activeLive) CharacterExpression.LISTENING else CharacterExpression.FRIENDLY,
+                            )
+                        }
                     }
+
+                    is AiGenerationResult.Failure -> {
+                        if (!_state.value.liveSessionActive && result.error.retryable) {
+                            val recovered = connectionManager.ensureConnectedOrRecover()
+                            if (recovered) {
+                                _state.update {
+                                    it.copy(
+                                        isThinking = false,
+                                        sessionPhase = LiveSessionPhase.IDLE,
+                                        statusNote = "Connection recovered cleanly. Please repeat or resend.",
+                                    )
+                                }
+                                characterModule.setExpression(CharacterExpression.FRIENDLY)
+                                return@launch
+                            }
+                        }
+
+                        characterModule.setExpression(CharacterExpression.ALERT)
+                        _state.update {
+                            it.copy(
+                                isThinking = false,
+                                liveSessionActive = false,
+                                sessionPhase = LiveSessionPhase.ERROR,
+                                statusNote = result.error.message,
+                            )
+                        }
+                    }
+                }
+            } catch (_: CancellationException) {
+                val activeLive = _state.value.liveSessionActive
+                _state.update {
+                    it.copy(
+                        isThinking = false,
+                        sessionPhase = if (activeLive) LiveSessionPhase.LISTENING else LiveSessionPhase.IDLE,
+                    )
                 }
             }
         }
     }
 
+    private suspend fun ensureLiveConnectionWithBackoff(contextLabel: String): Boolean {
+        val currentStatus = connectionManager.state.value.status
+        if (currentStatus is ConnectionStatus.Connected) {
+            return true
+        }
+
+        if (connectionManager.ensureConnectedOrRecover()) {
+            return true
+        }
+
+        val initialFailureStatus = connectionManager.state.value.status
+        if (!isRecoverableConnectionStatus(initialFailureStatus)) {
+            val message = extractFailureMessage(initialFailureStatus)
+            characterModule.setExpression(CharacterExpression.ALERT)
+            _state.update {
+                it.copy(
+                    isThinking = false,
+                    isListening = false,
+                    liveSessionActive = false,
+                    sessionPhase = LiveSessionPhase.ERROR,
+                    reconnectAttempt = 0,
+                    statusNote = message,
+                )
+            }
+            return false
+        }
+
+        val maxAttempts = _state.value.maxReconnectAttempts
+        for (attempt in 1..maxAttempts) {
+            if (!_state.value.liveSessionActive) return false
+            _state.update {
+                it.copy(
+                    sessionPhase = LiveSessionPhase.RECONNECTING,
+                    reconnectAttempt = attempt,
+                    statusNote = "Reconnecting $contextLabel ($attempt/$maxAttempts)...",
+                )
+            }
+            delay(reconnectBaseDelayMs * (1L shl (attempt - 1)))
+            if (!_state.value.liveSessionActive) return false
+
+            if (connectionManager.ensureConnectedOrRecover()) {
+                _state.update { it.copy(reconnectAttempt = 0) }
+                return true
+            }
+
+            val latestStatus = connectionManager.state.value.status
+            if (!isRecoverableConnectionStatus(latestStatus)) {
+                val message = extractFailureMessage(latestStatus)
+                characterModule.setExpression(CharacterExpression.ALERT)
+                _state.update {
+                    it.copy(
+                        isThinking = false,
+                        isListening = false,
+                        liveSessionActive = false,
+                        sessionPhase = LiveSessionPhase.ERROR,
+                        reconnectAttempt = 0,
+                        statusNote = message,
+                    )
+                }
+                return false
+            }
+        }
+
+        characterModule.setExpression(CharacterExpression.ALERT)
+        _state.update {
+            it.copy(
+                isThinking = false,
+                isListening = false,
+                liveSessionActive = false,
+                sessionPhase = LiveSessionPhase.ERROR,
+                reconnectAttempt = maxAttempts,
+                statusNote = "Connection paused after $maxAttempts reconnect attempts. Saved API key is intact — tap Start Live to retry.",
+            )
+        }
+        return false
+    }
+
+    private fun isRecoverableConnectionStatus(status: ConnectionStatus): Boolean = when (status) {
+        is ConnectionStatus.DegradedOrError -> status.error.retryable
+        is ConnectionStatus.Checking -> true
+        is ConnectionStatus.ConfiguredUnverified -> true
+        is ConnectionStatus.NotConfigured -> false
+        is ConnectionStatus.Connected -> true
+    }
+
+    private fun extractFailureMessage(status: ConnectionStatus): String = when (status) {
+        is ConnectionStatus.NotConfigured ->
+            "API Key Required: paste and test your personal Gemini API key in Settings."
+        is ConnectionStatus.DegradedOrError -> status.error.message
+        else -> "Unable to establish Gemini connection."
+    }
+
     fun speakText(text: String) {
         val clean = text.trim()
         if (clean.isEmpty()) return
-        if (!_state.value.ttsReady || tts == null) {
-            // Still pulse character lip-sync cleanly so the slot behavior is testable
-            characterModule.pulseSampleLipSync()
+        ensureTtsInitialized()
+        if (!enablePlatformSpeechApis || !_state.value.ttsReady || tts == null) {
+            // Pulse character lip-sync cleanly when TTS isn't initialized yet or in headless tests,
+            // and keep live session phase transitions consistent without blocking on audio hardware.
+            val returnExpr = if (_state.value.liveSessionActive) {
+                CharacterExpression.LISTENING
+            } else {
+                CharacterExpression.FRIENDLY
+            }
+            characterModule.pulseSampleLipSync(returnExpression = returnExpr)
+            _state.update {
+                it.copy(
+                    isSpeaking = false,
+                    sessionPhase = if (it.liveSessionActive) LiveSessionPhase.LISTENING else LiveSessionPhase.IDLE,
+                )
+            }
             return
         }
         val utteranceId = UUID.randomUUID().toString()
-        tts?.speak(clean, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+        val speakStatus = runCatching {
+            tts?.speak(clean, TextToSpeech.QUEUE_FLUSH, null, utteranceId) ?: TextToSpeech.ERROR
+        }.getOrDefault(TextToSpeech.ERROR)
+        if (speakStatus != TextToSpeech.SUCCESS) {
+            handleSpeechPlaybackFinished(completedCleanly = false)
+        }
     }
 
     fun stopSpeaking() {
-        runCatching { tts?.stop() }
-        characterModule.stopLipSyncAnimation()
-        _state.update { it.copy(isSpeaking = false) }
+        stopSpeakingInternal(resetPhase = true)
+    }
+
+    private fun stopSpeakingInternal(resetPhase: Boolean) {
+        if (enablePlatformSpeechApis) {
+            runCatching { tts?.stop() }
+        }
+        val returnExpr = if (_state.value.liveSessionActive) {
+            CharacterExpression.LISTENING
+        } else {
+            CharacterExpression.FRIENDLY
+        }
+        characterModule.stopLipSyncAnimation(returnExpression = returnExpr)
+        _state.update { current ->
+            val nextPhase = if (resetPhase) {
+                if (current.liveSessionActive) LiveSessionPhase.LISTENING else LiveSessionPhase.IDLE
+            } else {
+                current.sessionPhase
+            }
+            current.copy(isSpeaking = false, sessionPhase = nextPhase)
+        }
     }
 
     fun clearModuleError() {
@@ -304,13 +867,19 @@ class VoiceModule(
     }
 
     private fun applyTtsLocale(language: VoiceLanguage) {
+        if (!enablePlatformSpeechApis) return
         val locale = Locale.forLanguageTag(language.bcp47Tag)
         runCatching { tts?.language = locale }
     }
 
     private fun createRecognitionListener(): RecognitionListener = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) {
-            _state.update { it.copy(statusNote = "Speak now...") }
+            _state.update {
+                it.copy(
+                    sessionPhase = LiveSessionPhase.LISTENING,
+                    statusNote = "Speak now...",
+                )
+            }
         }
 
         override fun onBeginningOfSpeech() = Unit
@@ -321,10 +890,14 @@ class VoiceModule(
         }
 
         override fun onError(error: Int) {
-            characterModule.setExpression(CharacterExpression.FRIENDLY)
+            val activeLive = _state.value.liveSessionActive
+            val permRevoked = error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS
+            characterModule.setExpression(if (activeLive) CharacterExpression.LISTENING else CharacterExpression.FRIENDLY)
             _state.update {
                 it.copy(
                     isListening = false,
+                    hasMicPermission = if (permRevoked) false else it.hasMicPermission,
+                    sessionPhase = if (activeLive) LiveSessionPhase.LISTENING else LiveSessionPhase.IDLE,
                     statusNote = mapSpeechError(error),
                 )
             }
@@ -334,10 +907,17 @@ class VoiceModule(
             val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
             val best = matches?.firstOrNull().orEmpty()
             if (best.isNotBlank()) {
-                submitVoicePrompt(best)
+                submitVoicePrompt(best, fromVoiceInput = true)
             } else {
-                characterModule.setExpression(CharacterExpression.FRIENDLY)
-                _state.update { it.copy(isListening = false, statusNote = "No speech detected.") }
+                val activeLive = _state.value.liveSessionActive
+                characterModule.setExpression(if (activeLive) CharacterExpression.LISTENING else CharacterExpression.FRIENDLY)
+                _state.update {
+                    it.copy(
+                        isListening = false,
+                        sessionPhase = if (activeLive) LiveSessionPhase.LISTENING else LiveSessionPhase.IDLE,
+                        statusNote = "No speech detected.",
+                    )
+                }
             }
         }
 
@@ -365,8 +945,32 @@ class VoiceModule(
     }
 
     fun release() {
+        liveConnectJob?.cancel()
+        liveConnectJob = null
         activeQueryJob?.cancel()
-        runCatching { speechRecognizer?.destroy() }
-        runCatching { tts?.shutdown() }
+        activeQueryJob = null
+        rearmListeningJob?.cancel()
+        rearmListeningJob = null
+        if (enablePlatformSpeechApis) {
+            runCatching { speechRecognizer?.cancel() }
+            runCatching { speechRecognizer?.destroy() }
+            runCatching { tts?.stop() }
+            runCatching { tts?.shutdown() }
+        }
+        speechRecognizer = null
+        tts = null
+        ttsInitialized = false
+        characterModule.stopLipSyncAnimation()
+        _state.update {
+            it.copy(
+                ttsReady = false,
+                isListening = false,
+                isThinking = false,
+                isSpeaking = false,
+                liveSessionActive = false,
+                sessionPhase = LiveSessionPhase.IDLE,
+                partialTranscript = "",
+            )
+        }
     }
 }

@@ -36,9 +36,11 @@ import androidx.compose.material.icons.rounded.PlayCircle
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SettingsBrightness
+import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -72,10 +74,13 @@ import com.example.modules.chat.ChatLanguageMode
 import com.example.modules.chat.ChatMessage
 import com.example.modules.chat.ChatRole
 import com.example.modules.chat.ChatUiState
+import com.example.modules.ownervoice.OwnerVoiceState
 import com.example.ui.components.ConnectionStatusPill
 import com.example.ui.components.EntitlementBadge
 import com.example.ui.components.NexioGlassCard
 import com.example.ui.components.NexioLogoEmblem
+import com.example.ui.components.OfflineRetryBanner
+import com.example.ui.components.SyncModuleChipsRow
 import com.example.ui.navigation.NexioRoutes
 import com.example.ui.theme.LocalNexioColors
 import com.example.ui.theme.ThemeMode
@@ -91,13 +96,16 @@ private val starterPrompts = listOf(
 fun HomeHubScreen(
     connectionState: ConnectionUiState,
     entitlementState: EntitlementState,
+    ownerVoiceState: OwnerVoiceState,
     chatState: ChatUiState,
     themeMode: ThemeMode,
     onCycleTheme: () -> Unit,
     onReplayIntro: () -> Unit,
+    onRetryConnection: () -> Unit,
     onSelectLanguage: (ChatLanguageMode) -> Unit,
     onSendMessage: (String) -> Unit,
     onRetryMessage: (ChatMessage) -> Unit,
+    onStopGeneration: () -> Unit,
     onClearChat: () -> Unit,
     onClearChatModuleError: () -> Unit,
     onNavigate: (String) -> Unit,
@@ -148,11 +156,28 @@ fun HomeHubScreen(
             ) {
                 ConnectionStatusPill(
                     status = connectionState.status,
+                    isNetworkAvailable = connectionState.isNetworkAvailable,
                     onClick = { onNavigate(NexioRoutes.ROUTE_SETTINGS_API) },
                     modifier = Modifier.testTag("home_connection_pill"),
                 )
                 EntitlementBadge(tier = entitlementState.tier)
             }
+
+            SyncModuleChipsRow(
+                activeModelId = connectionState.selectedModelId,
+                omGuardianEnabled = ownerVoiceState.guardianEnabled,
+                omProfileEnrolled = ownerVoiceState.isProfileEnrolled,
+                onModelClick = { onNavigate(NexioRoutes.ROUTE_SETTINGS_API) },
+                onOmClick = { onNavigate(NexioRoutes.ROUTE_VOICE_ASSISTANT) },
+            )
+
+            OfflineRetryBanner(
+                isNetworkAvailable = connectionState.isNetworkAvailable,
+                status = connectionState.status,
+                hasKeyStored = connectionState.hasKeyStored,
+                onRetry = onRetryConnection,
+                onOpenSettings = { onNavigate(NexioRoutes.ROUTE_SETTINGS_API) },
+            )
 
             LazyRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -168,7 +193,7 @@ fun HomeHubScreen(
                 }
                 item {
                     QuickActionShortcut(
-                        label = "Tasks & Agent",
+                        label = "Tasks",
                         icon = Icons.Rounded.Bolt,
                         testTag = "shortcut_tasks_agent",
                         onClick = { onNavigate(NexioRoutes.ROUTE_AUTOMATIONS) },
@@ -176,7 +201,7 @@ fun HomeHubScreen(
                 }
                 item {
                     QuickActionShortcut(
-                        label = "API & Settings",
+                        label = "Settings",
                         icon = Icons.Rounded.Settings,
                         testTag = "shortcut_settings",
                         onClick = { onNavigate(NexioRoutes.ROUTE_SETTINGS_API) },
@@ -185,7 +210,7 @@ fun HomeHubScreen(
                 if (chatState.messages.isNotEmpty()) {
                     item {
                         QuickActionShortcut(
-                            label = "Clear Chat",
+                            label = "Clear",
                             icon = Icons.Rounded.DeleteSweep,
                             testTag = "shortcut_clear_chat",
                             onClick = onClearChat,
@@ -252,7 +277,7 @@ fun HomeHubScreen(
                                             strokeWidth = 2.dp,
                                         )
                                         Text(
-                                            text = "NEXIO is thinking (${connectionState.selectedModelId})...",
+                                            text = "NEXIO is thinking…",
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
@@ -277,7 +302,7 @@ fun HomeHubScreen(
                         .weight(1f)
                         .testTag("chat_prompt_input"),
                     placeholder = {
-                        Text("Ask NEXIO in Hindi, English, or Hinglish...")
+                        Text("Message NEXIO...")
                     },
                     maxLines = 3,
                     shape = RoundedCornerShape(24.dp),
@@ -293,23 +318,41 @@ fun HomeHubScreen(
                     ),
                 )
 
-                FilledIconButton(
-                    onClick = {
-                        if (draftPrompt.isNotBlank() && !chatState.isGenerating) {
-                            onSendMessage(draftPrompt)
-                            draftPrompt = ""
-                            focusManager.clearFocus()
-                        }
-                    },
-                    enabled = draftPrompt.isNotBlank() && !chatState.isGenerating,
-                    modifier = Modifier
-                        .size(52.dp)
-                        .testTag("chat_send_button"),
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.Send,
-                        contentDescription = "Send message to NEXIO",
-                    )
+                if (chatState.isGenerating) {
+                    FilledIconButton(
+                        onClick = onStopGeneration,
+                        colors = IconButtonDefaults.filledIconButtonColors(
+                            containerColor = MaterialTheme.colorScheme.errorContainer,
+                            contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                        ),
+                        modifier = Modifier
+                            .size(52.dp)
+                            .testTag("chat_stop_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Stop,
+                            contentDescription = "Stop generating reply",
+                        )
+                    }
+                } else {
+                    FilledIconButton(
+                        onClick = {
+                            if (draftPrompt.isNotBlank()) {
+                                onSendMessage(draftPrompt)
+                                draftPrompt = ""
+                                focusManager.clearFocus()
+                            }
+                        },
+                        enabled = draftPrompt.isNotBlank(),
+                        modifier = Modifier
+                            .size(52.dp)
+                            .testTag("chat_send_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.Send,
+                            contentDescription = "Send message to NEXIO",
+                        )
+                    }
                 }
             }
         }
@@ -345,7 +388,7 @@ private fun HomeHeaderBar(
                     color = MaterialTheme.colorScheme.onBackground,
                 )
                 Text(
-                    text = "Assistant: ${stringResource(R.string.assistant_name)} · Multilingual Core",
+                    text = "${stringResource(R.string.assistant_name)} Assistant",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -437,11 +480,11 @@ private fun EmptyChatWelcome(
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Text(
-                            text = "Connect Your Gemini API Key",
+                            text = "Add Your Gemini Key",
                             style = MaterialTheme.typography.titleMedium,
                         )
                         Text(
-                            text = "Save your personal Google Gemini key in Settings to start chatting with NEXIO in Hindi, English, or Hinglish.",
+                            text = "Save your personal key in Settings to chat in Hindi, English, or Hinglish.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -455,7 +498,7 @@ private fun EmptyChatWelcome(
                                 modifier = Modifier.size(18.dp),
                             )
                             Spacer(modifier = Modifier.size(8.dp))
-                            Text("Set Up Gemini Key")
+                            Text("Set Up Key")
                         }
                     }
                 }
@@ -469,7 +512,7 @@ private fun EmptyChatWelcome(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Text(
-                        text = "Try a Prompt (Hindi / English / Hinglish)",
+                        text = "Quick Prompts",
                         style = MaterialTheme.typography.titleMedium,
                     )
                     FlowRow(

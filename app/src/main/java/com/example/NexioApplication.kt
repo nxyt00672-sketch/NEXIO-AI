@@ -9,6 +9,7 @@ import com.example.core.security.ApiKeyStore
 import com.example.modules.automation.AutomationModule
 import com.example.modules.character.CharacterModule
 import com.example.modules.chat.ChatModule
+import com.example.modules.ownervoice.OwnerVoiceModule
 import com.example.modules.taskagent.TaskAgentModule
 import com.example.modules.voice.VoiceModule
 import com.example.ui.theme.ThemeController
@@ -32,6 +33,9 @@ class NexioApplication : Application() {
     lateinit var characterModule: CharacterModule
         private set
 
+    lateinit var ownerVoiceModule: OwnerVoiceModule
+        private set
+
     lateinit var voiceModule: VoiceModule
         private set
 
@@ -50,16 +54,30 @@ class NexioApplication : Application() {
             keyStore = apiKeyStore,
             provider = GeminiApiClient(),
         )
-        entitlementManager = EntitlementManager()
+        entitlementManager = EntitlementManager(this)
 
         chatModule = ChatModule(connectionManager)
         characterModule = CharacterModule()
+        ownerVoiceModule = OwnerVoiceModule(context = this)
         voiceModule = VoiceModule(
             context = this,
             connectionManager = connectionManager,
             characterModule = characterModule,
+            ownerVoiceModule = ownerVoiceModule,
         )
         automationModule = AutomationModule(connectionManager)
         taskAgentModule = TaskAgentModule(connectionManager)
+    }
+
+    fun onAppBackgrounded() {
+        if (::voiceModule.isInitialized) {
+            voiceModule.onAppBackgrounded()
+        }
+        if (::ownerVoiceModule.isInitialized) {
+            ownerVoiceModule.onAppBackgrounded()
+        }
+        if (::characterModule.isInitialized) {
+            characterModule.onAppBackgrounded()
+        }
     }
 }

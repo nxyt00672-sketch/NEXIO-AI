@@ -70,7 +70,7 @@ data class ChatUiState(
  */
 class ChatModule(
     private val connectionManager: ConnectionManager,
-    dispatcher: kotlinx.coroutines.CoroutineDispatcher = Dispatchers.Main.immediate,
+    dispatcher: kotlinx.coroutines.CoroutineDispatcher? = null,
 ) {
     private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
         _state.update {
@@ -81,7 +81,9 @@ class ChatModule(
         }
     }
 
-    private val scope = CoroutineScope(SupervisorJob() + dispatcher + exceptionHandler)
+    private val scope: CoroutineScope by lazy {
+        CoroutineScope(SupervisorJob() + (dispatcher ?: Dispatchers.Main.immediate) + exceptionHandler)
+    }
     private var activeSendJob: Job? = null
 
     private val _state = MutableStateFlow(ChatUiState())
@@ -128,12 +130,19 @@ class ChatModule(
                 lastError = null,
             )
         }
-        val historyTurns = buildHistoryTurns()
+        val historyTurns = buildHistoryTurns(excludeTrailingUserPrompt = prompt)
         executePrompt(prompt = prompt, historyTurns = historyTurns, language = language)
+    }
+
+    fun stopGeneration() {
+        activeSendJob?.cancel()
+        activeSendJob = null
+        _state.update { it.copy(isGenerating = false) }
     }
 
     fun clearConversation() {
         activeSendJob?.cancel()
+        activeSendJob = null
         _state.update {
             it.copy(
                 messages = emptyList(),
@@ -155,54 +164,66 @@ class ChatModule(
     ) {
         activeSendJob?.cancel()
         activeSendJob = scope.launch {
-            val systemInstruction =
-                "You are NEXIO, a helpful, concise, privacy-respecting personal AI assistant inside NEXIO AI. " +
-                    language.promptHint
+            try {
+                val systemInstruction =
+                    "You are NEXIO, a helpful, concise, privacy-respecting personal AI assistant inside NEXIO AI. " +
+                        language.promptHint
 
-            when (
-                val result = connectionManager.generateContent(
-                    prompt = prompt,
-                    systemInstruction = systemInstruction,
-                    history = historyTurns,
-                    maxOutputTokens = 768,
-                )
-            ) {
-                is AiGenerationResult.Success -> {
-                    val replyMsg = ChatMessage(
-                        role = ChatRole.ASSISTANT,
-                        text = result.text,
-                        languageLabel = language.label,
-                        latencyMs = result.latencyMs,
+                when (
+                    val result = connectionManager.generateContent(
+                        prompt = prompt,
+                        systemInstruction = systemInstruction,
+                        history = historyTurns,
+                        maxOutputTokens = 768,
                     )
-                    _state.update {
-                        it.copy(
-                            messages = it.messages + replyMsg,
-                            isGenerating = false,
-                            lastError = null,
+                ) {
+                    is AiGenerationResult.Success -> {
+                        val replyMsg = ChatMessage(
+                            role = ChatRole.ASSISTANT,
+                            text = result.text,
+                            languageLabel = language.label,
+                            latencyMs = result.latencyMs,
                         )
+                        _state.update {
+                            it.copy(
+                                messages = it.messages + replyMsg,
+                                isGenerating = false,
+                                lastError = null,
+                            )
+                        }
+                    }
+                    is AiGenerationResult.Failure -> {
+                        val errMsg = ChatMessage(
+                            role = ChatRole.ERROR,
+                            text = result.error.message,
+                            retryPrompt = prompt,
+                        )
+                        _state.update {
+                            it.copy(
+                                messages = it.messages + errMsg,
+                                isGenerating = false,
+                                lastError = result.error,
+                            )
+                        }
                     }
                 }
-                is AiGenerationResult.Failure -> {
-                    val errMsg = ChatMessage(
-                        role = ChatRole.ERROR,
-                        text = result.error.message,
-                        retryPrompt = prompt,
-                    )
-                    _state.update {
-                        it.copy(
-                            messages = it.messages + errMsg,
-                            isGenerating = false,
-                            lastError = result.error,
-                        )
-                    }
-                }
+            } catch (_: kotlinx.coroutines.CancellationException) {
+                _state.update { it.copy(isGenerating = false) }
             }
         }
     }
 
-    private fun buildHistoryTurns(): List<AiConversationTurn> {
-        return _state.value.messages
+    private fun buildHistoryTurns(excludeTrailingUserPrompt: String? = null): List<AiConversationTurn> {
+        val conversational = _state.value.messages
             .filter { it.role == ChatRole.USER || it.role == ChatRole.ASSISTANT }
+            .toMutableList()
+        if (excludeTrailingUserPrompt != null &&
+            conversational.lastOrNull()?.role == ChatRole.USER &&
+            conversational.lastOrNull()?.text == excludeTrailingUserPrompt
+        ) {
+            conversational.removeAt(conversational.lastIndex)
+        }
+        return conversational
             .takeLast(10)
             .map { msg ->
                 AiConversationTurn(
