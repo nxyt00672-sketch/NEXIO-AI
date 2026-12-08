@@ -64,6 +64,7 @@ data class TaskAgentUiState(
  */
 class TaskAgentModule(
     private val connectionManager: ConnectionManager,
+    dispatcher: kotlinx.coroutines.CoroutineDispatcher = Dispatchers.Main.immediate,
 ) {
     private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
         _state.update {
@@ -71,7 +72,7 @@ class TaskAgentModule(
         }
     }
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + exceptionHandler)
+    private val scope = CoroutineScope(SupervisorJob() + dispatcher + exceptionHandler)
     private val activeJobs = mutableMapOf<String, Job>()
 
     private val _state = MutableStateFlow(TaskAgentUiState())

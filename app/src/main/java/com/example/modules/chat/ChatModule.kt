@@ -70,6 +70,7 @@ data class ChatUiState(
  */
 class ChatModule(
     private val connectionManager: ConnectionManager,
+    dispatcher: kotlinx.coroutines.CoroutineDispatcher = Dispatchers.Main.immediate,
 ) {
     private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
         _state.update {
@@ -80,7 +81,7 @@ class ChatModule(
         }
     }
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + exceptionHandler)
+    private val scope = CoroutineScope(SupervisorJob() + dispatcher + exceptionHandler)
     private var activeSendJob: Job? = null
 
     private val _state = MutableStateFlow(ChatUiState())

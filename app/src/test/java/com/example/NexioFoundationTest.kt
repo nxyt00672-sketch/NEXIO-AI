@@ -180,5 +180,16 @@ class NexioFoundationTest {
             (result as com.example.core.ai.AiGenerationResult.Success).text,
         )
     }
+
+    @Test
+    fun `chat language modes cover auto english hindi and hinglish`() {
+        val modes = com.example.modules.chat.ChatLanguageMode.entries
+        assertEquals(4, modes.size)
+        assertTrue(modes.any { it.label == "Auto" })
+        assertTrue(modes.any { it.label == "English" })
+        assertTrue(modes.any { it.label == "हिंदी" })
+        assertTrue(modes.any { it.label == "Hinglish" })
+    }
 }
+
 

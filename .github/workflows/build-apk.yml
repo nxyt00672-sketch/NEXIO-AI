@@ -41,7 +41,7 @@ jobs:
       - name: Ensure Gradle wrapper is executable
         run: chmod +x ./gradlew
 
-      - name: Ensure ephemeral debug keystore exists for debug/test tasks
+      - name: Ensure ephemeral debug keystore exists for Gradle debug/test tasks
         run: |
           if [ ! -f debug.keystore ]; then
             keytool -genkeypair -v \
@@ -106,12 +106,12 @@ jobs:
           elif [ "${{ github.event_name }}" = "release" ]; then
             TAG_NAME="${{ github.event.release.tag_name }}"
           else
-            TAG_NAME="v1.0.0-build.${{ github.run_number }}"
+            TAG_NAME="latest"
           fi
           echo "tag_name=$TAG_NAME" >> "$GITHUB_OUTPUT"
 
           if [ "${{ steps.signing.outputs.has_release_signing }}" = "true" ]; then
-            SRC_APK=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+            SRC_APK=$(find app/build/outputs/apk/release -name "*.apk" ! -name "*-unsigned.apk" | head -n 1)
             OUT_APK="release-apk/NEXIO-AI-${TAG_NAME}-release.apk"
           else
             SRC_APK=$(find app/build/outputs/apk/debug -name "*.apk" | head -n 1)
@@ -128,11 +128,11 @@ jobs:
           ls -lh "$OUT_APK"
 
       - name: Publish raw .apk directly to GitHub Releases
-        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'release' || github.event_name == 'workflow_dispatch'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.package_apk.outputs.tag_name }}
-          name: "NEXIO AI ${{ steps.package_apk.outputs.tag_name }}"
+          name: "NEXIO AI (${{ steps.package_apk.outputs.tag_name }})"
           generate_release_notes: true
+          make_latest: true
           files: |
             ${{ steps.package_apk.outputs.apk_path }}
