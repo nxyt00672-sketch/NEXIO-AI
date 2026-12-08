@@ -1,0 +1,138 @@
+name: Build and Release NEXIO AI APK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - "v*"
+  release:
+    types:
+      - published
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag name for direct .apk upload (e.g., v1.0.0)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    name: Build APK & Publish to GitHub Releases
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle with caching
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Ensure Gradle wrapper is executable
+        run: chmod +x ./gradlew
+
+      - name: Ensure ephemeral debug keystore exists for debug/test tasks
+        run: |
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Run unit tests
+        run: ./gradlew :app:testDebugUnitTest
+
+      - name: Configure optional release signing from GitHub Secrets
+        id: signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
+            KEYSTORE_FILE="${{ runner.temp }}/nexio-release.jks"
+            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
+            if [ -n "$KEY_ALIAS" ] && [ "$KEY_ALIAS" != "upload" ]; then
+              keytool -changealias \
+                -alias "$KEY_ALIAS" \
+                -destalias "upload" \
+                -keystore "$KEYSTORE_FILE" \
+                -storepass "$STORE_PASSWORD" \
+                -keypass "$KEY_PASSWORD"
+            fi
+            echo "has_release_signing=true" >> "$GITHUB_OUTPUT"
+            echo "keystore_file=$KEYSTORE_FILE" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_release_signing=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build signed release APK (when signing secrets are configured)
+        if: steps.signing.outputs.has_release_signing == 'true'
+        env:
+          KEYSTORE_PATH: ${{ steps.signing.outputs.keystore_file }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: ./gradlew :app:assembleRelease
+
+      - name: Build installable debug APK (fallback when signing secrets are not set)
+        if: steps.signing.outputs.has_release_signing != 'true'
+        run: ./gradlew :app:assembleDebug
+
+      - name: Stage raw .apk for GitHub Release (no .zip archives)
+        id: package_apk
+        run: |
+          mkdir -p release-apk
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.release_tag }}" ]; then
+            TAG_NAME="${{ inputs.release_tag }}"
+          elif [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            TAG_NAME="${GITHUB_REF#refs/tags/}"
+          elif [ "${{ github.event_name }}" = "release" ]; then
+            TAG_NAME="${{ github.event.release.tag_name }}"
+          else
+            TAG_NAME="v1.0.0-build.${{ github.run_number }}"
+          fi
+          echo "tag_name=$TAG_NAME" >> "$GITHUB_OUTPUT"
+
+          if [ "${{ steps.signing.outputs.has_release_signing }}" = "true" ]; then
+            SRC_APK=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+            OUT_APK="release-apk/NEXIO-AI-${TAG_NAME}-release.apk"
+          else
+            SRC_APK=$(find app/build/outputs/apk/debug -name "*.apk" | head -n 1)
+            OUT_APK="release-apk/NEXIO-AI-${TAG_NAME}-debug.apk"
+          fi
+
+          if [ -z "$SRC_APK" ] || [ ! -f "$SRC_APK" ]; then
+            echo "Expected .apk output was not generated." >&2
+            exit 1
+          fi
+
+          cp "$SRC_APK" "$OUT_APK"
+          echo "apk_path=$OUT_APK" >> "$GITHUB_OUTPUT"
+          ls -lh "$OUT_APK"
+
+      - name: Publish raw .apk directly to GitHub Releases
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'release' || github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.package_apk.outputs.tag_name }}
+          name: "NEXIO AI ${{ steps.package_apk.outputs.tag_name }}"
+          generate_release_notes: true
+          files: |
+            ${{ steps.package_apk.outputs.apk_path }}
