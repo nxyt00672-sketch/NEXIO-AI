@@ -97,7 +97,8 @@ fun SettingsApiScreen(
     onSelectModel: (String) -> Unit,
     onSelectThemeMode: (ThemeMode) -> Unit,
     onReplayIntro: () -> Unit,
-    onToggleProPreview: (Boolean) -> Unit,
+    onOpenLicenseDialog: () -> Unit = {},
+    onClearLicense: () -> Unit = {},
     onSaveUserProfile: (preferredName: String, ageInput: String?) -> Unit = { _, _ -> },
     onSyncMicPermission: (Boolean) -> Unit = {},
     onSyncAccessibilityPermission: (Boolean) -> Unit = {},
@@ -566,11 +567,11 @@ fun SettingsApiScreen(
                 }
             }
 
-            // 5. Entitlement Base (Free vs Pro, Zero Ads, Zero Payment Gateways)
+            // 5. Free vs Premium License (Offline Ed25519 Signature Verification)
             item {
                 NexioSectionHeader(
-                    title = "Plan & Privacy",
-                    subtitle = "Zero ads · No payment gateways",
+                    title = "Plan & License",
+                    subtitle = "Offline verified license · Zero ads",
                 )
             }
 
@@ -585,11 +586,46 @@ fun SettingsApiScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text(
-                                text = "Current Plan",
-                                style = MaterialTheme.typography.titleMedium,
+                            Column {
+                                Text(
+                                    text = if (entitlementState.isPro) "Premium Active" else "Free Plan",
+                                    style = MaterialTheme.typography.titleMedium,
+                                )
+                                Text(
+                                    text = if (entitlementState.isPro) {
+                                        val days = entitlementState.remainingDays ?: 0
+                                        val exp = entitlementState.expiresDateLabel?.let { " · Expires $it" }.orEmpty()
+                                        "$days days left$exp"
+                                    } else {
+                                        val rem = entitlementState.freeLiveRemainingSeconds
+                                        "Live today: ${rem / 60}m ${rem % 60}s left"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (entitlementState.isPro) nexioColors.success else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.testTag("settings_license_status_subtitle"),
+                                )
+                            }
+                            EntitlementBadge(
+                                tier = entitlementState.tier,
+                                remainingDays = entitlementState.remainingDays,
+                                onClick = onOpenLicenseDialog,
                             )
-                            EntitlementBadge(tier = entitlementState.tier)
+                        }
+
+                        if (!entitlementState.activatedCodePreview.isNullOrBlank()) {
+                            Text(
+                                text = "Code: ${entitlementState.activatedCodePreview}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+
+                        if (!entitlementState.licenseError.isNullOrBlank()) {
+                            Text(
+                                text = entitlementState.licenseError,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                            )
                         }
 
                         FeatureGate.entries.forEach { gate ->
@@ -601,7 +637,7 @@ fun SettingsApiScreen(
                             ) {
                                 Icon(
                                     imageVector = if (unlocked) Icons.Rounded.CheckCircle else Icons.Rounded.Lock,
-                                    contentDescription = if (unlocked) "Unlocked" else "Pro gated",
+                                    contentDescription = if (unlocked) "Unlocked" else "Locked",
                                     tint = if (unlocked) nexioColors.success else nexioColors.violetGlow,
                                     modifier = Modifier.size(18.dp),
                                 )
@@ -619,29 +655,52 @@ fun SettingsApiScreen(
                             }
                         }
 
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(top = 4.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "Pro Preview",
-                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                                )
-                                Text(
-                                    text = "Unlock Pro modules locally (no billing)",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
+                        if (entitlementState.isPro) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                OutlinedButton(
+                                    onClick = onOpenLicenseDialog,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .testTag("settings_change_license_code_button"),
+                                ) {
+                                    Text("Change Code")
+                                }
+                                OutlinedButton(
+                                    onClick = onClearLicense,
+                                    modifier = Modifier
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .testTag("settings_remove_license_button"),
+                                    border = BorderStroke(
+                                        1.dp,
+                                        MaterialTheme.colorScheme.error.copy(alpha = 0.5f),
+                                    ),
+                                ) {
+                                    Text(
+                                        text = "Remove",
+                                        color = MaterialTheme.colorScheme.error,
+                                    )
+                                }
                             }
-                            Switch(
-                                checked = entitlementState.isPreviewOverrideActive,
-                                onCheckedChange = onToggleProPreview,
-                                modifier = Modifier.testTag("pro_preview_switch"),
-                            )
+                        } else {
+                            Button(
+                                onClick = onOpenLicenseDialog,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .defaultMinSize(minHeight = 48.dp)
+                                    .testTag("settings_enter_license_code_button"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Lock,
+                                    contentDescription = "Enter license code",
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(modifier = Modifier.size(8.dp))
+                                Text("Enter code")
+                            }
                         }
                     }
                 }

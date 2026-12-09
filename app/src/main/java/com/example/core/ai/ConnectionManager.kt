@@ -42,6 +42,7 @@ data class ConnectionUiState(
     val selectedModelId: String = DEFAULT_MODEL_ID,
     val supportedModels: List<AiModelOption> = emptyList(),
     val discoveredRemoteModels: List<String> = emptyList(),
+    val discoveredLiveModels: List<String> = emptyList(),
     val keyMetadata: StoredKeyMetadata? = null,
     val lastLatencyMs: Long? = null,
     val lastCheckedAtMillis: Long? = null,
@@ -352,6 +353,7 @@ class ConnectionManager(
                             isNetworkAvailable = true,
                             selectedModelId = syncedUiModel,
                             discoveredRemoteModels = filteredRemoteModels,
+                            discoveredLiveModels = result.liveAudioModels,
                             lastLatencyMs = result.latencyMs,
                             lastCheckedAtMillis = now,
                             successfulChecks = it.successfulChecks + 1,
@@ -430,6 +432,7 @@ class ConnectionManager(
                         isNetworkAvailable = true,
                         selectedModelId = syncedUiModel,
                         discoveredRemoteModels = filteredRemoteModels,
+                        discoveredLiveModels = result.liveAudioModels,
                         lastLatencyMs = result.latencyMs,
                         lastCheckedAtMillis = now,
                         successfulChecks = it.successfulChecks + 1,
@@ -474,12 +477,7 @@ class ConnectionManager(
             storedModel
         }
 
-        val profileContext = userProfileStore?.buildSystemContextNote()
-        val effectiveSystemInstruction = when {
-            profileContext.isNullOrBlank() -> systemInstruction
-            systemInstruction.isNullOrBlank() -> profileContext
-            else -> "$systemInstruction $profileContext"
-        }
+        val effectiveSystemInstruction = enrichSystemInstruction(systemInstruction)
 
         suspend fun attemptModel(targetModel: String): AiGenerationResult = try {
             provider.generateContent(
@@ -608,6 +606,19 @@ class ConnectionManager(
             }
         }
         return result
+    }
+
+    fun currentApiKeyOrNull(): String? = keyStore.getApiKey(provider.providerId.id)
+
+    fun userProfileContextNote(): String? = userProfileStore?.buildSystemContextNote()
+
+    fun enrichSystemInstruction(systemInstruction: String?): String? {
+        val profileContext = userProfileStore?.buildSystemContextNote()
+        return when {
+            profileContext.isNullOrBlank() -> systemInstruction
+            systemInstruction.isNullOrBlank() -> profileContext
+            else -> "$systemInstruction $profileContext"
+        }
     }
 
     private companion object {

@@ -27,12 +27,19 @@ import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.compose.NavHost
@@ -41,6 +48,7 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.core.ai.ConnectionUiState
 import com.example.core.entitlement.EntitlementState
+import com.example.core.entitlement.LicenseValidationResult
 import com.example.core.profile.UserProfileState
 import com.example.modules.automation.AutomationPresetsUiState
 import com.example.modules.automation.AutomationRulesUiState
@@ -55,6 +63,7 @@ import com.example.modules.taskagent.TaskAgentUiState
 import com.example.modules.voice.VoiceUiState
 import com.example.ui.MainViewModel
 import com.example.ui.components.AnimatedBrandIntro
+import com.example.ui.components.EnterLicenseCodeDialog
 import com.example.ui.components.NexioLogoEmblem
 import com.example.ui.navigation.NexioDestination
 import com.example.ui.navigation.NexioRoutes
@@ -194,6 +203,33 @@ private fun NexioNavigationShell(
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route ?: NexioRoutes.ROUTE_HOME_HUB
+    var showLicenseDialog by rememberSaveable { mutableStateOf(false) }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.refreshEntitlement()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    if (showLicenseDialog) {
+        EnterLicenseCodeDialog(
+            currentError = entitlementState.licenseError,
+            onDismiss = {
+                viewModel.clearLicenseError()
+                showLicenseDialog = false
+            },
+            onSubmitCode = { code ->
+                if (viewModel.activateLicenseCode(code) is LicenseValidationResult.Valid) {
+                    showLicenseDialog = false
+                }
+            },
+        )
+    }
 
     fun navigateTo(route: String) {
         navController.navigate(route) {
@@ -312,6 +348,8 @@ private fun NexioNavigationShell(
                                 onToggleLikeMessage = { viewModel.chatModule.toggleLikeMessage(it.id) },
                                 onSpeakChatMessage = { msg -> viewModel.voiceModule.speakChatMessage(msg.id, msg.text) },
                                 onStopSpeaking = { viewModel.voiceModule.stopSpeaking() },
+                                onSelectCompanionMode = { viewModel.selectCompanionMode(it) },
+                                onOpenLicenseDialog = { showLicenseDialog = true },
                             )
                         }
                         composable(NexioRoutes.ROUTE_VOICE_ASSISTANT) {
@@ -356,6 +394,12 @@ private fun NexioNavigationShell(
                                 onSetAudioFilterEnabled = { viewModel.voiceModule.setAudioFilterEnabled(it) },
                                 onSelectNoiseFilterMode = { viewModel.voiceModule.setNoiseFilterMode(it) },
                                 onClearAudioFilterError = { viewModel.voiceModule.clearAudioFilterError() },
+                                onSelectCompanionMode = { viewModel.selectCompanionMode(it) },
+                                onSetSystemAudioCaptureEnabled = { viewModel.voiceModule.setSystemAudioCaptureEnabled(it) },
+                                onSystemAudioConsentResult = { code, data ->
+                                    viewModel.voiceModule.onSystemAudioConsentResult(code, data)
+                                },
+                                onOpenLicenseDialog = { showLicenseDialog = true },
                             )
                         }
                         composable(NexioRoutes.ROUTE_AUTOMATIONS) {
@@ -486,6 +530,7 @@ private fun NexioNavigationShell(
                                 onClearTaskAgentError = { viewModel.taskAgentModule.clearModuleError() },
                                 onOpenVoiceAssistant = { navigateTo(NexioRoutes.ROUTE_VOICE_ASSISTANT) },
                                 onOpenSettingsApi = { navigateTo(NexioRoutes.ROUTE_SETTINGS_API) },
+                                onOpenLicenseDialog = { showLicenseDialog = true },
                             )
                         }
                         composable(NexioRoutes.ROUTE_SETTINGS_API) {
@@ -500,7 +545,8 @@ private fun NexioNavigationShell(
                                 onSelectModel = { viewModel.selectModel(it) },
                                 onSelectThemeMode = { viewModel.setThemeMode(it) },
                                 onReplayIntro = { viewModel.replayBrandIntro() },
-                                onToggleProPreview = { viewModel.setProPreviewEnabled(it) },
+                                onOpenLicenseDialog = { showLicenseDialog = true },
+                                onClearLicense = { viewModel.clearLicense() },
                                 onSaveUserProfile = { name, ageInput ->
                                     viewModel.saveUserProfile(
                                         preferredName = name,

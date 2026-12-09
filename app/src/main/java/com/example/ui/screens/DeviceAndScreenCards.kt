@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AccessibilityNew
 import androidx.compose.material.icons.rounded.Alarm
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PanTool
 import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -90,6 +91,8 @@ fun DeviceAndScreenSection(
     onUpdateScreenPrompt: (String) -> Unit,
     onAnalyzeScreenContext: () -> Unit,
     onRevokeScreenConsent: () -> Unit,
+    isScreenReadingUnlocked: Boolean = true,
+    onRequestUnlockCode: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val nexioColors = LocalNexioColors.current
@@ -332,7 +335,53 @@ fun DeviceAndScreenSection(
             }
         }
 
-        // Card 2: Accessibility Screen Assistant & On-Demand Screen Understanding
+        // Card 2: Accessibility Screen Assistant & On-Demand Screen Understanding (Premium Gated)
+        if (!isScreenReadingUnlocked) {
+            NexioGlassCard(accentBorder = nexioColors.violetGlow.copy(alpha = 0.45f)) {
+                Column(
+                    modifier = Modifier
+                        .padding(16.dp)
+                        .testTag("screen_understanding_card"),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Lock,
+                            contentDescription = "Screen Reading locked",
+                            tint = nexioColors.violetGlow,
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Screen Reading", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                text = "Read screen context & control UI with Premium.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = onRequestUnlockCode,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("screen_reading_enter_code_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Lock,
+                            contentDescription = "Enter license code",
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(modifier = Modifier.size(6.dp))
+                        Text("Enter code")
+                    }
+                }
+            }
+            return@Column
+        }
+
         val screenState = automationState.screenState
         val isGranted = screenState.consentStatus == ScreenConsentStatus.CONSENT_GRANTED
         val a11yStatus = screenState.accessibilityStatus

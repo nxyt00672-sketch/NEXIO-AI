@@ -2,10 +2,13 @@ package com.example.ui
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import com.example.core.ai.CompanionMode
 import com.example.core.ai.ConnectionManager
 import com.example.core.ai.ConnectionUiState
 import com.example.core.entitlement.EntitlementManager
 import com.example.core.entitlement.EntitlementState
+import com.example.core.entitlement.FeatureGate
+import com.example.core.entitlement.LicenseValidationResult
 import com.example.core.profile.UserProfileState
 import com.example.core.profile.UserProfileStore
 import com.example.modules.automation.AutomationModule
@@ -98,7 +101,40 @@ class MainViewModel(
     fun testConnection() = connectionManager.testConnection()
     fun clearApiKey() = connectionManager.clearApiKey()
     fun selectModel(modelId: String) = connectionManager.selectModel(modelId)
-    fun setProPreviewEnabled(enabled: Boolean) = entitlementManager.setProPreviewEnabled(enabled)
+
+    fun activateLicenseCode(rawCode: String): LicenseValidationResult =
+        entitlementManager.activateLicenseCode(rawCode)
+
+    fun clearLicense() {
+        chatModule.setCompanionMode(CompanionMode.NORMAL)
+        voiceModule.setCompanionMode(CompanionMode.NORMAL)
+        voiceModule.setSystemAudioCaptureEnabled(false)
+        entitlementManager.clearLicense()
+    }
+
+    fun clearLicenseError() {
+        entitlementManager.clearLicenseError()
+    }
+
+    fun refreshEntitlement() {
+        entitlementManager.refreshEntitlement()
+        if (!entitlementManager.hasAccess(FeatureGate.GIRLFRIEND_MODE)) {
+            chatModule.setCompanionMode(CompanionMode.NORMAL)
+            voiceModule.setCompanionMode(CompanionMode.NORMAL)
+            voiceModule.setSystemAudioCaptureEnabled(false)
+        }
+    }
+
+    fun selectCompanionMode(mode: CompanionMode): Boolean {
+        if (mode.requiresPremium && !entitlementManager.hasAccess(FeatureGate.GIRLFRIEND_MODE)) {
+            chatModule.setCompanionMode(CompanionMode.NORMAL)
+            voiceModule.setCompanionMode(CompanionMode.NORMAL)
+            return false
+        }
+        val chatOk = chatModule.setCompanionMode(mode)
+        val voiceOk = voiceModule.setCompanionMode(mode)
+        return chatOk && voiceOk
+    }
 
     class Factory(
         private val themeController: ThemeController,

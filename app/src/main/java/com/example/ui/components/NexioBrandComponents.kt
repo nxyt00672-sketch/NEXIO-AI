@@ -9,12 +9,15 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -22,11 +25,21 @@ import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.HourglassTop
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -316,17 +329,19 @@ fun SyncModuleChipsRow(
 @Composable
 fun EntitlementBadge(
     tier: EntitlementTier,
+    remainingDays: Int? = null,
+    onClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val nexioColors = LocalNexioColors.current
     val isPro = tier == EntitlementTier.PRO
     val accent = if (isPro) nexioColors.violetGlow else nexioColors.cyanGlow
-    Surface(
-        modifier = modifier,
-        shape = CircleShape,
-        color = accent.copy(alpha = if (nexioColors.isDark) 0.16f else 0.12f),
-        border = BorderStroke(1.dp, accent.copy(alpha = 0.42f)),
-    ) {
+    val badgeLabel = when {
+        isPro && remainingDays != null -> "PREMIUM · ${remainingDays}d"
+        isPro -> "PREMIUM"
+        else -> "FREE"
+    }
+    val content: @Composable () -> Unit = {
         Row(
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -339,12 +354,146 @@ fun EntitlementBadge(
                 modifier = Modifier.size(14.dp),
             )
             Text(
-                text = "${tier.displayName.uppercase()} • NO ADS",
+                text = badgeLabel,
                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
                 color = accent,
             )
         }
     }
+
+    if (onClick != null) {
+        Surface(
+            onClick = onClick,
+            modifier = modifier,
+            shape = CircleShape,
+            color = accent.copy(alpha = if (nexioColors.isDark) 0.16f else 0.12f),
+            border = BorderStroke(1.dp, accent.copy(alpha = 0.42f)),
+            content = content,
+        )
+    } else {
+        Surface(
+            modifier = modifier,
+            shape = CircleShape,
+            color = accent.copy(alpha = if (nexioColors.isDark) 0.16f else 0.12f),
+            border = BorderStroke(1.dp, accent.copy(alpha = 0.42f)),
+            content = content,
+        )
+    }
+}
+
+@Composable
+fun LockedFeatureChip(
+    label: String = "Enter code",
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val nexioColors = LocalNexioColors.current
+    val accent = nexioColors.violetGlow
+    Surface(
+        onClick = onClick,
+        modifier = modifier.defaultMinSize(minHeight = 36.dp),
+        shape = CircleShape,
+        color = accent.copy(alpha = if (nexioColors.isDark) 0.14f else 0.10f),
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.45f)),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Lock,
+                contentDescription = "Locked feature",
+                tint = accent,
+                modifier = Modifier.size(14.dp),
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                color = accent,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+@Composable
+fun EnterLicenseCodeDialog(
+    currentError: String?,
+    onDismiss: () -> Unit,
+    onSubmitCode: (String) -> Unit,
+) {
+    var codeInput by rememberSaveable { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = {
+            Icon(
+                imageVector = Icons.Rounded.Lock,
+                contentDescription = "Enter license code",
+                tint = MaterialTheme.colorScheme.primary,
+            )
+        },
+        title = {
+            Text("Activate Premium")
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Enter your signed license code to unlock Unlimited Live, Girlfriend mode, Screen Reading, and System Audio.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedTextField(
+                    value = codeInput,
+                    onValueChange = { codeInput = it },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("license_code_input"),
+                    label = { Text("License code") },
+                    placeholder = { Text("NEXIO1.••••") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(
+                        onDone = {
+                            if (codeInput.isNotBlank()) {
+                                onSubmitCode(codeInput)
+                            }
+                        },
+                    ),
+                )
+                if (!currentError.isNullOrBlank()) {
+                    Text(
+                        text = currentError,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.testTag("license_error_text"),
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onSubmitCode(codeInput) },
+                enabled = codeInput.isNotBlank(),
+                modifier = Modifier
+                    .defaultMinSize(minHeight = 48.dp)
+                    .testTag("license_activate_button"),
+            ) {
+                Text("Activate")
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier
+                    .defaultMinSize(minHeight = 48.dp)
+                    .testTag("license_cancel_button"),
+            ) {
+                Text("Cancel")
+            }
+        },
+    )
 }
 
 @Composable

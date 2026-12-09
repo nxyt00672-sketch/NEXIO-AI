@@ -1,8 +1,12 @@
 package com.example.ui.screens
 
 import android.Manifest
+import android.app.Activity
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionManager
 import android.net.Uri
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -27,10 +31,14 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Hearing
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
+import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.PanTool
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Shield
@@ -71,6 +79,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.core.ai.AiTurnRole
+import com.example.core.ai.CompanionMode
 import com.example.core.ai.ConnectionUiState
 import com.example.core.entitlement.EntitlementState
 import com.example.core.entitlement.FeatureGate
@@ -89,6 +98,7 @@ import com.example.modules.voice.VoiceLanguage
 import com.example.modules.voice.VoiceUiState
 import com.example.ui.components.ConnectionStatusPill
 import com.example.ui.components.EntitlementBadge
+import com.example.ui.components.LockedFeatureChip
 import com.example.ui.components.NexioGlassCard
 import com.example.ui.components.NexioSectionHeader
 import com.example.ui.components.OfflineRetryBanner
@@ -137,6 +147,10 @@ fun VoiceAssistantScreen(
     onSetAudioFilterEnabled: (Boolean) -> Unit = {},
     onSelectNoiseFilterMode: (NoiseFilterMode) -> Unit = {},
     onClearAudioFilterError: () -> Unit = {},
+    onSelectCompanionMode: (CompanionMode) -> Boolean = { true },
+    onSetSystemAudioCaptureEnabled: (Boolean) -> Boolean = { false },
+    onSystemAudioConsentResult: (Int, Intent?) -> Unit = { _, _ -> },
+    onOpenLicenseDialog: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val nexioColors = LocalNexioColors.current
@@ -149,8 +163,14 @@ fun VoiceAssistantScreen(
     ) { granted ->
         onUpdateMicPermission(granted)
         if (granted) {
-            onToggleListening()
+            onStartLiveSession()
         }
+    }
+
+    val systemAudioProjectionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        onSystemAudioConsentResult(result.resultCode, result.data)
     }
 
     val omMicPermissionLauncher = rememberLauncherForActivityResult(
@@ -217,20 +237,24 @@ fun VoiceAssistantScreen(
                 ) {
                     Column {
                         Text(
-                            text = "Voice & 3D",
+                            text = "Voice & Live",
                             style = MaterialTheme.typography.headlineSmall,
                         )
                         Text(
-                            text = if (entitlementState.hasAccess(FeatureGate.VOICE_3D_AVATAR)) {
-                                "Pro Avatar Active"
+                            text = if (entitlementState.isPro) {
+                                "Premium · ${entitlementState.remainingDays ?: 0}d left"
                             } else {
-                                "3D Character Ready"
+                                "Free Live: ${formatLiveSeconds(entitlementState.freeLiveRemainingSeconds)} left today"
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    EntitlementBadge(tier = entitlementState.tier)
+                    EntitlementBadge(
+                        tier = entitlementState.tier,
+                        remainingDays = entitlementState.remainingDays,
+                        onClick = onOpenLicenseDialog,
+                    )
                 }
             }
 
@@ -368,26 +392,124 @@ fun VoiceAssistantScreen(
                                 },
                             )
 
-                            // Start / Interrupt / Stop Live Session controls
+                            // Free daily quota or Premium Live badge + Start Live / Stop primary controls
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                if (entitlementState.isPro) {
+                                    Text(
+                                        text = buildString {
+                                            append("Unlimited Live")
+                                            if (voiceState.firstAudioLatencyMs != null) {
+                                                append(" · ${voiceState.firstAudioLatencyMs} ms")
+                                            }
+                                        },
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = nexioColors.success,
+                                    )
+                                } else {
+                                    Text(
+                                        text = "Free quota: ${formatLiveSeconds(entitlementState.freeLiveRemainingSeconds)} left",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = if (entitlementState.hasFreeLiveQuotaRemaining) {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        } else {
+                                            MaterialTheme.colorScheme.error
+                                        },
+                                    )
+                                    LockedFeatureChip(
+                                        label = "Enter code",
+                                        onClick = onOpenLicenseDialog,
+                                        modifier = Modifier.testTag("live_quota_enter_code_chip"),
+                                    )
+                                }
+                            }
+
+                            // Companion Mode: Normal vs Girlfriend (Premium, SFW)
+                            val girlfriendUnlocked = entitlementState.hasAccess(FeatureGate.GIRLFRIEND_MODE)
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                CompanionMode.entries.forEach { mode ->
+                                    val locked = mode.requiresPremium && !girlfriendUnlocked
+                                    FilterChip(
+                                        selected = !locked && voiceState.companionMode == mode,
+                                        onClick = {
+                                            if (locked || !onSelectCompanionMode(mode)) {
+                                                onOpenLicenseDialog()
+                                            }
+                                        },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = when {
+                                                    locked -> Icons.Rounded.Lock
+                                                    mode == CompanionMode.GIRLFRIEND -> Icons.Rounded.Favorite
+                                                    else -> Icons.Rounded.AutoAwesome
+                                                },
+                                                contentDescription = if (locked) "Locked feature" else mode.label,
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                        },
+                                        label = { Text(if (locked) "${mode.label} · Enter code" else mode.label) },
+                                        modifier = Modifier.testTag("live_mode_${mode.name.lowercase()}"),
+                                    )
+                                }
+                            }
+
+                            // Primary Start Live / Stop toggle + Interrupt button
                             FlowRow(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                Button(
-                                    onClick = onStartLiveSession,
-                                    enabled = !voiceState.liveSessionActive || voiceState.sessionPhase == LiveSessionPhase.ERROR,
-                                    modifier = Modifier
-                                        .defaultMinSize(minHeight = 48.dp)
-                                        .testTag("live_session_start_button"),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.PlayArrow,
-                                        contentDescription = "Start live conversation",
-                                        modifier = Modifier.size(18.dp),
-                                    )
-                                    Spacer(modifier = Modifier.size(6.dp))
-                                    Text(if (voiceState.sessionPhase == LiveSessionPhase.ERROR) "Reconnect Live" else "Start Live")
+                                if (voiceState.liveSessionActive) {
+                                    Button(
+                                        onClick = onStopLiveSession,
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = MaterialTheme.colorScheme.error,
+                                        ),
+                                        modifier = Modifier
+                                            .defaultMinSize(minHeight = 48.dp)
+                                            .testTag("live_session_stop_button"),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Stop,
+                                            contentDescription = "Stop live conversation",
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                        Spacer(modifier = Modifier.size(6.dp))
+                                        Text("Stop")
+                                    }
+                                } else {
+                                    Button(
+                                        onClick = {
+                                            if (!voiceState.hasMicPermission && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                                                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                            } else {
+                                                onStartLiveSession()
+                                            }
+                                        },
+                                        modifier = Modifier
+                                            .defaultMinSize(minHeight = 48.dp)
+                                            .testTag("live_session_start_button"),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.PlayArrow,
+                                            contentDescription = "Start live conversation",
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                        Spacer(modifier = Modifier.size(6.dp))
+                                        Text(
+                                            if (voiceState.sessionPhase == LiveSessionPhase.ERROR) {
+                                                "Reconnect Live"
+                                            } else {
+                                                "Start Live"
+                                            },
+                                        )
+                                    }
                                 }
 
                                 val canInterrupt = voiceState.isThinking ||
@@ -409,21 +531,68 @@ fun VoiceAssistantScreen(
                                     Spacer(modifier = Modifier.size(6.dp))
                                     Text("Interrupt")
                                 }
+                            }
 
-                                OutlinedButton(
-                                    onClick = onStopLiveSession,
-                                    enabled = voiceState.liveSessionActive || voiceState.sessionPhase != LiveSessionPhase.IDLE,
-                                    modifier = Modifier
-                                        .defaultMinSize(minHeight = 48.dp)
-                                        .testTag("live_session_stop_button"),
+                            // Video / System-Audio Listening (Premium)
+                            val systemAudioUnlocked = entitlementState.hasAccess(FeatureGate.VIDEO_SYSTEM_AUDIO)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Row(
+                                    modifier = Modifier.weight(1f),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Rounded.Stop,
-                                        contentDescription = "Stop live conversation",
+                                        imageVector = if (systemAudioUnlocked) Icons.Rounded.MusicNote else Icons.Rounded.Lock,
+                                        contentDescription = "Video and system audio listening",
+                                        tint = if (systemAudioUnlocked) MaterialTheme.colorScheme.primary else nexioColors.violetGlow,
                                         modifier = Modifier.size(18.dp),
                                     )
-                                    Spacer(modifier = Modifier.size(6.dp))
-                                    Text("Stop")
+                                    Column {
+                                        Text(
+                                            text = "Video / System-Audio Listening",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                        )
+                                        Text(
+                                            text = if (systemAudioUnlocked) {
+                                                "Listen to device playback together in Live mode"
+                                            } else {
+                                                "Premium feature"
+                                            },
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                                if (systemAudioUnlocked) {
+                                    Switch(
+                                        checked = voiceState.systemAudioCaptureEnabled,
+                                        onCheckedChange = { enable ->
+                                            if (enable && !voiceState.systemAudioConsentGranted) {
+                                                val mgr = ContextCompat.getSystemService(
+                                                    context,
+                                                    MediaProjectionManager::class.java,
+                                                )
+                                                if (mgr != null) {
+                                                    systemAudioProjectionLauncher.launch(mgr.createScreenCaptureIntent())
+                                                } else {
+                                                    onSetSystemAudioCaptureEnabled(false)
+                                                }
+                                            } else {
+                                                onSetSystemAudioCaptureEnabled(enable)
+                                            }
+                                        },
+                                        modifier = Modifier.testTag("live_system_audio_switch"),
+                                    )
+                                } else {
+                                    LockedFeatureChip(
+                                        label = "Enter code",
+                                        onClick = onOpenLicenseDialog,
+                                        modifier = Modifier.testTag("live_system_audio_unlock_button"),
+                                    )
                                 }
                             }
 
@@ -1049,4 +1218,11 @@ private fun LivePhaseChip(
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
         )
     }
+}
+
+private fun formatLiveSeconds(totalSeconds: Int): String {
+    val safe = totalSeconds.coerceAtLeast(0)
+    val mins = safe / 60
+    val secs = safe % 60
+    return if (mins > 0) "${mins}m ${secs}s" else "${secs}s"
 }

@@ -237,6 +237,7 @@ class GeminiApiClient(
         return try {
             val root = mapAdapter.fromJson(body) ?: emptyMap()
             val modelsList = root["models"] as? List<Map<String, Any?>> ?: emptyList()
+            val bidiDiscovered = mutableListOf<String>()
             val discovered = modelsList.mapNotNull { item ->
                 val rawName = item["name"] as? String ?: return@mapNotNull null
                 if (!rawName.startsWith("models/")) return@mapNotNull null
@@ -244,9 +245,21 @@ class GeminiApiClient(
                 if (!shortName.contains("gemini", ignoreCase = true)) return@mapNotNull null
 
                 val methods = item["supportedGenerationMethods"] as? List<*>
+                if (methods?.any { it == "bidiGenerateContent" } == true &&
+                    !shortName.contains("tts", ignoreCase = true) &&
+                    !shortName.contains("embedding", ignoreCase = true)
+                ) {
+                    bidiDiscovered.add(shortName)
+                }
                 val supportsGenerate = methods == null || methods.any { it == "generateContent" }
                 if (supportsGenerate && !isNonConversationalModel(shortName)) shortName else null
             }
+            val prioritizedLiveModels = bidiDiscovered.sortedWith(
+                compareByDescending<String> { it.contains("native-audio", ignoreCase = true) }
+                    .thenByDescending { it.contains("latest", ignoreCase = true) || it.contains("3.", ignoreCase = true) || it.contains("2.5", ignoreCase = true) }
+                    .thenByDescending { it.contains("live", ignoreCase = true) }
+                    .thenBy { it.contains("exp", ignoreCase = true) },
+            )
             val preferredSupportedIds = supportedModels.map { it.id }
             val prioritizedDiscovered = discovered.sortedWith(
                 compareByDescending<String> { preferredSupportedIds.contains(it) }
@@ -267,6 +280,7 @@ class GeminiApiClient(
                 activeModel = resolvedModel,
                 availableModels = prioritizedDiscovered,
                 latencyMs = latencyMs,
+                liveAudioModels = prioritizedLiveModels,
             )
         } catch (e: Exception) {
             AiHealthResult.Failure(

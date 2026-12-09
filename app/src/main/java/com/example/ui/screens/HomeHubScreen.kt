@@ -33,8 +33,10 @@ import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.LightMode
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PlayCircle
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
@@ -72,8 +74,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.core.ai.CompanionMode
 import com.example.core.ai.ConnectionUiState
 import com.example.core.entitlement.EntitlementState
+import com.example.core.entitlement.FeatureGate
 import com.example.core.ui.ModuleErrorBoundary
 import com.example.modules.chat.ChatLanguageMode
 import com.example.modules.chat.ChatMessage
@@ -82,6 +86,7 @@ import com.example.modules.chat.ChatUiState
 import com.example.modules.ownervoice.OwnerVoiceState
 import com.example.ui.components.ConnectionStatusPill
 import com.example.ui.components.EntitlementBadge
+import com.example.ui.components.LockedFeatureChip
 import com.example.ui.components.NexioGlassCard
 import com.example.ui.components.NexioLogoEmblem
 import com.example.ui.components.OfflineRetryBanner
@@ -120,6 +125,8 @@ fun HomeHubScreen(
     onToggleLikeMessage: (ChatMessage) -> Unit = {},
     onSpeakChatMessage: (ChatMessage) -> Unit = {},
     onStopSpeaking: () -> Unit = {},
+    onSelectCompanionMode: (CompanionMode) -> Boolean = { true },
+    onOpenLicenseDialog: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val nexioColors = LocalNexioColors.current
@@ -171,7 +178,11 @@ fun HomeHubScreen(
                     onClick = { onNavigate(NexioRoutes.ROUTE_SETTINGS_API) },
                     modifier = Modifier.testTag("home_connection_pill"),
                 )
-                EntitlementBadge(tier = entitlementState.tier)
+                EntitlementBadge(
+                    tier = entitlementState.tier,
+                    remainingDays = entitlementState.remainingDays,
+                    onClick = onOpenLicenseDialog,
+                )
             }
 
             SyncModuleChipsRow(
@@ -261,6 +272,49 @@ fun HomeHubScreen(
                         label = { Text(if (chatAutoSpeakEnabled) "Voice: On" else "Voice: Off") },
                         modifier = Modifier.testTag("chat_voice_read_toggle"),
                     )
+                }
+            }
+
+            // Mode selector: Normal vs Girlfriend (Premium, strictly SFW)
+            val girlfriendUnlocked = entitlementState.hasAccess(FeatureGate.GIRLFRIEND_MODE)
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                items(CompanionMode.entries) { mode ->
+                    val locked = mode.requiresPremium && !girlfriendUnlocked
+                    FilterChip(
+                        selected = !locked && chatState.companionMode == mode,
+                        onClick = {
+                            if (locked || !onSelectCompanionMode(mode)) {
+                                onOpenLicenseDialog()
+                            }
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = when {
+                                    locked -> Icons.Rounded.Lock
+                                    mode == CompanionMode.GIRLFRIEND -> Icons.Rounded.Favorite
+                                    else -> Icons.Rounded.AutoAwesome
+                                },
+                                contentDescription = if (locked) "Locked feature" else mode.label,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        },
+                        label = {
+                            Text(if (locked) "${mode.label} · Enter code" else mode.label)
+                        },
+                        modifier = Modifier.testTag("chat_mode_${mode.name.lowercase()}"),
+                    )
+                }
+                if (!girlfriendUnlocked) {
+                    item {
+                        LockedFeatureChip(
+                            label = "Enter code",
+                            onClick = onOpenLicenseDialog,
+                            modifier = Modifier.testTag("home_enter_code_chip"),
+                        )
+                    }
                 }
             }
 

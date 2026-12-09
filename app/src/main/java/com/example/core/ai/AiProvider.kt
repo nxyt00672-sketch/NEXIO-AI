@@ -78,6 +78,7 @@ sealed interface AiHealthResult {
         val activeModel: String,
         val availableModels: List<String>,
         val latencyMs: Long,
+        val liveAudioModels: List<String> = emptyList(),
     ) : AiHealthResult
 
     data class Failure(

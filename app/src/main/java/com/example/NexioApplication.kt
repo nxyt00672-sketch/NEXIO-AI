@@ -88,6 +88,7 @@ class NexioApplication : Application() {
             characterModule = characterModule,
             ownerVoiceModule = ownerVoiceModule,
             audioFilterEngine = audioFilterEngine,
+            entitlementManager = entitlementManager,
         )
         chatModule = ChatModule(
             connectionManager = connectionManager,
@@ -96,6 +97,7 @@ class NexioApplication : Application() {
                     voiceModule.speakChatMessage(msgId, replyText)
                 }
             },
+            entitlementManager = entitlementManager,
         )
         automationModule = AutomationModule(connectionManager)
         automationQueueStore = com.example.modules.automation.AutomationQueueStore.create(this)

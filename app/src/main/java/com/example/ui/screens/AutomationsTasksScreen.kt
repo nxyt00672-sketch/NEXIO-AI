@@ -209,12 +209,14 @@ fun AutomationsTasksScreen(
     onClearTaskAgentError: () -> Unit,
     onOpenVoiceAssistant: () -> Unit,
     onOpenSettingsApi: () -> Unit,
+    onOpenLicenseDialog: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
     val nexioColors = LocalNexioColors.current
     var taskGoalInput by rememberSaveable { mutableStateOf("") }
 
+    val screenReadingUnlocked = entitlementState.hasAccess(FeatureGate.SCREEN_READING)
     val agentUnlocked = entitlementState.hasAccess(FeatureGate.MULTI_STEP_AUTOMATIONS)
     val ecosystemUnlocked = entitlementState.hasAccess(FeatureGate.ECOSYSTEM_CONNECTORS)
 
@@ -305,7 +307,11 @@ fun AutomationsTasksScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    EntitlementBadge(tier = entitlementState.tier)
+                    EntitlementBadge(
+                        tier = entitlementState.tier,
+                        remainingDays = entitlementState.remainingDays,
+                        onClick = onOpenLicenseDialog,
+                    )
                 }
             }
 
@@ -477,6 +483,8 @@ fun AutomationsTasksScreen(
                         onUpdateScreenPrompt = onUpdateScreenPrompt,
                         onAnalyzeScreenContext = onAnalyzeScreenContext,
                         onRevokeScreenConsent = onRevokeScreenConsent,
+                        isScreenReadingUnlocked = screenReadingUnlocked,
+                        onRequestUnlockCode = onOpenLicenseDialog,
                     )
                 }
             }
@@ -620,22 +628,28 @@ fun AutomationsTasksScreen(
                                         tint = nexioColors.violetGlow,
                                     )
                                     Text(
-                                        text = "Pro Tier Required",
+                                        text = "Premium Required",
                                         style = MaterialTheme.typography.titleMedium,
                                     )
                                 }
                                 Text(
-                                    text = "Enable Pro Preview in Settings to test multi-step checkpointed agent tasks (Zero Ads).",
+                                    text = "Unlock multi-step checkpointed agent tasks with a Premium license code.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                                 OutlinedButton(
-                                    onClick = onOpenSettingsApi,
+                                    onClick = onOpenLicenseDialog,
                                     modifier = Modifier
                                         .defaultMinSize(minHeight = 48.dp)
                                         .testTag("agent_pro_gate_settings_btn"),
                                 ) {
-                                    Text("Open Settings")
+                                    Icon(
+                                        imageVector = Icons.Rounded.Lock,
+                                        contentDescription = "Enter license code",
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Spacer(modifier = Modifier.size(6.dp))
+                                    Text("Enter code")
                                 }
                             } else {
                                 OutlinedTextField(
@@ -820,12 +834,18 @@ fun AutomationsTasksScreen(
                                 }
                             } else {
                                 OutlinedButton(
-                                    onClick = onOpenSettingsApi,
+                                    onClick = onOpenLicenseDialog,
                                     modifier = Modifier
                                         .defaultMinSize(minHeight = 48.dp)
                                         .testTag("ecosystem_btn_${slot.platform.name.lowercase()}"),
                                 ) {
-                                    Text("Pro • Open Settings")
+                                    Icon(
+                                        imageVector = Icons.Rounded.Lock,
+                                        contentDescription = "Enter license code",
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Spacer(modifier = Modifier.size(6.dp))
+                                    Text("Enter code")
                                 }
                             }
                         }

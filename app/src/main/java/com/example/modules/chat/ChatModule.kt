@@ -4,7 +4,11 @@ import com.example.core.ai.AiConversationTurn
 import com.example.core.ai.AiError
 import com.example.core.ai.AiGenerationResult
 import com.example.core.ai.AiTurnRole
+import com.example.core.ai.CompanionMode
 import com.example.core.ai.ConnectionManager
+import com.example.core.ai.SafeContentGuard
+import com.example.core.entitlement.EntitlementManager
+import com.example.core.entitlement.FeatureGate
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -59,6 +63,7 @@ data class ChatMessage(
 data class ChatUiState(
     val messages: List<ChatMessage> = emptyList(),
     val languageMode: ChatLanguageMode = ChatLanguageMode.AUTO,
+    val companionMode: CompanionMode = CompanionMode.NORMAL,
     val isGenerating: Boolean = false,
     val lastError: AiError? = null,
     val moduleError: String? = null,
@@ -73,6 +78,7 @@ class ChatModule(
     private val connectionManager: ConnectionManager,
     dispatcher: kotlinx.coroutines.CoroutineDispatcher? = null,
     private val onAssistantReply: ((messageId: String, text: String) -> Unit)? = null,
+    private val entitlementManager: EntitlementManager? = null,
 ) {
     private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
         _state.update {
@@ -95,17 +101,50 @@ class ChatModule(
         _state.update { it.copy(languageMode = mode) }
     }
 
+    /**
+     * Switches between [CompanionMode.NORMAL] and [CompanionMode.GIRLFRIEND].
+     * Returns `true` if applied, or `false` if Premium access is required.
+     */
+    fun setCompanionMode(mode: CompanionMode): Boolean {
+        if (mode.requiresPremium && entitlementManager?.hasAccess(FeatureGate.GIRLFRIEND_MODE) == false) {
+            _state.update { it.copy(companionMode = CompanionMode.NORMAL) }
+            return false
+        }
+        _state.update { it.copy(companionMode = mode) }
+        return true
+    }
+
     fun sendMessage(rawText: String) {
         val prompt = rawText.trim()
         if (prompt.isEmpty() || _state.value.isGenerating) return
 
         val language = _state.value.languageMode
+        val effectiveMode = resolveEffectiveMode()
         val historyTurns = buildHistoryTurns()
         val userMsg = ChatMessage(
             role = ChatRole.USER,
             text = prompt,
             languageLabel = language.label,
         )
+
+        if (SafeContentGuard.containsExplicitOrNsfwRequest(prompt)) {
+            val refusalText = SafeContentGuard.buildPoliteRefusalReply(prompt, effectiveMode)
+            val replyMsg = ChatMessage(
+                role = ChatRole.ASSISTANT,
+                text = refusalText,
+                languageLabel = language.label,
+            )
+            _state.update {
+                it.copy(
+                    messages = it.messages + userMsg + replyMsg,
+                    isGenerating = false,
+                    lastError = null,
+                    moduleError = null,
+                )
+            }
+            runCatching { onAssistantReply?.invoke(replyMsg.id, replyMsg.text) }
+            return
+        }
 
         _state.update {
             it.copy(
@@ -116,7 +155,21 @@ class ChatModule(
             )
         }
 
-        executePrompt(prompt = prompt, historyTurns = historyTurns, language = language)
+        executePrompt(
+            prompt = prompt,
+            historyTurns = historyTurns,
+            language = language,
+            companionMode = effectiveMode,
+        )
+    }
+
+    private fun resolveEffectiveMode(): CompanionMode {
+        val requested = _state.value.companionMode
+        if (requested.requiresPremium && entitlementManager?.hasAccess(FeatureGate.GIRLFRIEND_MODE) == false) {
+            _state.update { it.copy(companionMode = CompanionMode.NORMAL) }
+            return CompanionMode.NORMAL
+        }
+        return requested
     }
 
     fun retryLastPrompt(failedMessage: ChatMessage) {
@@ -133,7 +186,12 @@ class ChatModule(
             )
         }
         val historyTurns = buildHistoryTurns(excludeTrailingUserPrompt = prompt)
-        executePrompt(prompt = prompt, historyTurns = historyTurns, language = language)
+        executePrompt(
+            prompt = prompt,
+            historyTurns = historyTurns,
+            language = language,
+            companionMode = resolveEffectiveMode(),
+        )
     }
 
     fun stopGeneration() {
@@ -177,14 +235,15 @@ class ChatModule(
         prompt: String,
         historyTurns: List<AiConversationTurn>,
         language: ChatLanguageMode,
+        companionMode: CompanionMode,
     ) {
         activeSendJob?.cancel()
         activeSendJob = scope.launch {
             try {
-                val systemInstruction =
-                    "You are NEXIO, a warm, helpful, privacy-respecting female personal AI assistant inside NEXIO AI. " +
-                        "Respond in natural, concise, human-like conversational phrasing without stiff or robotic filler. " +
-                        language.promptHint
+                val systemInstruction = SafeContentGuard.buildChatSystemInstruction(
+                    mode = companionMode,
+                    languageHint = language.promptHint,
+                )
 
                 when (
                     val result = connectionManager.generateContent(

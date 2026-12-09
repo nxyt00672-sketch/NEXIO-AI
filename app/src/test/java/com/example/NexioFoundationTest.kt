@@ -23,19 +23,37 @@ import java.util.concurrent.atomic.AtomicInteger
 class NexioFoundationTest {
 
     @Test
-    fun `entitlement manager defaults to free with zero ads`() {
-        val manager = EntitlementManager()
+    fun `entitlement manager defaults to free and unlocks via signed offline license`() {
+        val validator = com.example.core.entitlement.LicenseValidator(
+            publicKeyBytes = TestEd25519Signer.testPublicKey,
+            clockMillis = { 1_700_000_000_000L },
+        )
+        val manager = EntitlementManager(
+            licenseValidator = validator,
+            clockMillis = { 1_700_000_000_000L },
+        )
         val state = manager.state.value
 
         assertEquals(EntitlementTier.FREE, state.tier)
         assertFalse(state.adsEnabled)
         assertTrue(manager.hasAccess(FeatureGate.CORE_ASSISTANT))
+        assertTrue(manager.hasAccess(FeatureGate.BASIC_LIVE))
+        assertFalse(manager.hasAccess(FeatureGate.UNLIMITED_LIVE))
+        assertFalse(manager.hasAccess(FeatureGate.GIRLFRIEND_MODE))
+        assertFalse(manager.hasAccess(FeatureGate.SCREEN_READING))
+        assertFalse(manager.hasAccess(FeatureGate.VIDEO_SYSTEM_AUDIO))
         assertFalse(manager.hasAccess(FeatureGate.VOICE_3D_AVATAR))
         assertFalse(manager.hasAccess(FeatureGate.MULTI_STEP_AUTOMATIONS))
 
-        manager.setProPreviewEnabled(true)
+        val signedCode = TestEd25519Signer.signLicenseCode("""{"tier":"PREMIUM","exp":"2026-12-31"}""")
+        val res = manager.activateLicenseCode(signedCode)
+        assertTrue(res is com.example.core.entitlement.LicenseValidationResult.Valid)
         assertEquals(EntitlementTier.PRO, manager.state.value.tier)
         assertFalse(manager.state.value.adsEnabled)
+        assertTrue(manager.hasAccess(FeatureGate.UNLIMITED_LIVE))
+        assertTrue(manager.hasAccess(FeatureGate.GIRLFRIEND_MODE))
+        assertTrue(manager.hasAccess(FeatureGate.SCREEN_READING))
+        assertTrue(manager.hasAccess(FeatureGate.VIDEO_SYSTEM_AUDIO))
         assertTrue(manager.hasAccess(FeatureGate.VOICE_3D_AVATAR))
     }
 
@@ -751,12 +769,26 @@ class NexioFoundationTest {
         val dispatcher = kotlinx.coroutines.test.StandardTestDispatcher(testScheduler)
         val prefsCtx = TestPrefsContext()
 
-        val entitlementFirst = EntitlementManager(prefsCtx)
+        val fixedNow = 1_700_000_000_000L
+        val testValidator = com.example.core.entitlement.LicenseValidator(
+            publicKeyBytes = TestEd25519Signer.testPublicKey,
+            clockMillis = { fixedNow },
+        )
+        val entitlementFirst = EntitlementManager(
+            context = prefsCtx,
+            licenseValidator = testValidator,
+            clockMillis = { fixedNow },
+        )
         assertEquals(EntitlementTier.FREE, entitlementFirst.state.value.tier)
         assertFalse(entitlementFirst.state.value.adsEnabled)
-        entitlementFirst.setProPreviewEnabled(true)
+        val code = TestEd25519Signer.signLicenseCode("PREMIUM|2027-06-01")
+        assertTrue(entitlementFirst.activateLicenseCode(code) is com.example.core.entitlement.LicenseValidationResult.Valid)
 
-        val entitlementRestored = EntitlementManager(prefsCtx)
+        val entitlementRestored = EntitlementManager(
+            context = prefsCtx,
+            licenseValidator = testValidator,
+            clockMillis = { fixedNow },
+        )
         assertEquals(EntitlementTier.PRO, entitlementRestored.state.value.tier)
         assertFalse(entitlementRestored.state.value.adsEnabled)
 
@@ -1398,10 +1430,19 @@ class NexioFoundationTest {
     fun `ecosystem modules gate via entitlement support presets and isolate launch or draft errors`() = runTest {
         val dispatcher = kotlinx.coroutines.test.StandardTestDispatcher(testScheduler)
         val prefsCtx = TestPrefsContext()
-        val entitlements = EntitlementManager(prefsCtx)
+        val fixedNow = 1_700_000_000_000L
+        val entitlements = EntitlementManager(
+            context = prefsCtx,
+            licenseValidator = com.example.core.entitlement.LicenseValidator(
+                publicKeyBytes = TestEd25519Signer.testPublicKey,
+                clockMillis = { fixedNow },
+            ),
+            clockMillis = { fixedNow },
+        )
         assertFalse(entitlements.hasAccess(FeatureGate.ECOSYSTEM_CONNECTORS))
         assertFalse(entitlements.state.value.adsEnabled)
-        entitlements.setProPreviewEnabled(true)
+        val code = TestEd25519Signer.signLicenseCode("""{"tier":"PREMIUM","exp":"2028-01-01"}""")
+        assertTrue(entitlements.activateLicenseCode(code) is com.example.core.entitlement.LicenseValidationResult.Valid)
         assertTrue(entitlements.hasAccess(FeatureGate.ECOSYSTEM_CONNECTORS))
         assertFalse(entitlements.state.value.adsEnabled)
 
@@ -2681,6 +2722,478 @@ class NexioFoundationTest {
         } finally {
             tempDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun `ed25519 verifier matches RFC 8032 vectors and rejects tampered signatures`() {
+        // RFC 8032 Section 7.1 TEST 1 (empty message)
+        val pk1 = com.example.core.entitlement.LicenseValidator.hexToBytes(
+            "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+        )
+        val sig1 = com.example.core.entitlement.LicenseValidator.hexToBytes(
+            "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155" +
+                "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+        )
+        assertTrue(com.example.core.entitlement.Ed25519Verifier.verify(ByteArray(0), sig1, pk1))
+        assertFalse(com.example.core.entitlement.Ed25519Verifier.verify(byteArrayOf(0x01), sig1, pk1))
+
+        // RFC 8032 Section 7.1 TEST 2 (1-byte message 0x72)
+        val pk2 = com.example.core.entitlement.LicenseValidator.hexToBytes(
+            "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+        )
+        val sig2 = com.example.core.entitlement.LicenseValidator.hexToBytes(
+            "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da" +
+                "085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00",
+        )
+        assertTrue(com.example.core.entitlement.Ed25519Verifier.verify(byteArrayOf(0x72), sig2, pk2))
+
+        // RFC 8032 Section 7.1 TEST 3 (2-byte message 0xaf, 0x82)
+        val pk3 = com.example.core.entitlement.LicenseValidator.hexToBytes(
+            "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025",
+        )
+        val sig3 = com.example.core.entitlement.LicenseValidator.hexToBytes(
+            "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac" +
+                "18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a",
+        )
+        assertTrue(com.example.core.entitlement.Ed25519Verifier.verify(byteArrayOf(0xaf.toByte(), 0x82.toByte()), sig3, pk3))
+
+        // Tamper 1 bit of signature -> fails
+        val tamperedSig = sig3.copyOf().apply { this[10] = (this[10].toInt() xor 0x04).toByte() }
+        assertFalse(com.example.core.entitlement.Ed25519Verifier.verify(byteArrayOf(0xaf.toByte(), 0x82.toByte()), tamperedSig, pk3))
+    }
+
+    @Test
+    fun `offline license rejects expired or tampered codes shows remaining days and enforces free live quota`() {
+        var nowMillis = 1_767_225_600_000L // 2026-01-01T00:00:00Z
+        val validator = com.example.core.entitlement.LicenseValidator(
+            publicKeyBytes = TestEd25519Signer.testPublicKey,
+            clockMillis = { nowMillis },
+        )
+        val prefsCtx = TestPrefsContext()
+        val manager = EntitlementManager(
+            context = prefsCtx,
+            licenseValidator = validator,
+            clockMillis = { nowMillis },
+            freeLiveDailyLimitSeconds = 120,
+        )
+
+        // Free quota tracking + daily reset
+        assertTrue(manager.canStartLiveSession())
+        assertEquals(120, manager.state.value.freeLiveRemainingSeconds)
+        assertTrue(manager.consumeLiveSeconds(90))
+        assertEquals(30, manager.state.value.freeLiveRemainingSeconds)
+        assertFalse(manager.consumeLiveSeconds(40))
+        assertFalse(manager.canStartLiveSession())
+
+        // Next calendar day resets Free quota automatically
+        nowMillis += 86_400_000L
+        manager.refreshEntitlement()
+        assertEquals(120, manager.state.value.freeLiveRemainingSeconds)
+        assertTrue(manager.canStartLiveSession())
+
+        // Expired license is rejected cleanly
+        val expiredCode = TestEd25519Signer.signLicenseCode("""{"tier":"PREMIUM","exp":"2025-12-31"}""")
+        val expiredRes = manager.activateLicenseCode(expiredCode)
+        assertTrue(expiredRes is com.example.core.entitlement.LicenseValidationResult.Invalid && expiredRes.isExpired)
+        assertEquals(EntitlementTier.FREE, manager.state.value.tier)
+
+        // Tampered payload with original signature fails Ed25519 verification
+        val validCode = TestEd25519Signer.signLicenseCode("PREMIUM|2026-01-12")
+        val parts = validCode.removePrefix("NEXIO1.").split('.')
+        val forgedPayload = java.util.Base64.getUrlEncoder().withoutPadding()
+            .encodeToString("PREMIUM|2099-12-31".toByteArray())
+        val tamperedRes = manager.activateLicenseCode("NEXIO1.$forgedPayload.${parts[1]}")
+        assertTrue(tamperedRes is com.example.core.entitlement.LicenseValidationResult.Invalid)
+        assertEquals(EntitlementTier.FREE, manager.state.value.tier)
+
+        // Valid signed license unlocks Premium & displays remaining days
+        val validRes = manager.activateLicenseCode(validCode)
+        assertTrue(validRes is com.example.core.entitlement.LicenseValidationResult.Valid)
+        assertEquals(EntitlementTier.PRO, manager.state.value.tier)
+        assertTrue((manager.state.value.remainingDays ?: 0) >= 10)
+        assertTrue(manager.hasAccess(FeatureGate.SCREEN_READING))
+        assertTrue(manager.hasAccess(FeatureGate.VIDEO_SYSTEM_AUDIO))
+
+        // Clearing license restores Free tier cleanly
+        manager.clearLicense()
+        assertEquals(EntitlementTier.FREE, manager.state.value.tier)
+        assertEquals(null, manager.state.value.remainingDays)
+    }
+
+    @Test
+    fun `companion modes enforce premium gate and block 18 plus or nsfw politely in any language`() = runTest {
+        val dispatcher = kotlinx.coroutines.test.StandardTestDispatcher(testScheduler)
+        val prefsCtx = TestPrefsContext()
+        var nowMillis = 1_767_225_600_000L
+        val entitlements = EntitlementManager(
+            context = prefsCtx,
+            licenseValidator = com.example.core.entitlement.LicenseValidator(
+                publicKeyBytes = TestEd25519Signer.testPublicKey,
+                clockMillis = { nowMillis },
+            ),
+            clockMillis = { nowMillis },
+        )
+        val keyStore = InMemoryApiKeyStore().apply {
+            saveApiKey("gemini", "AIzaSySafeCompanionTestKey12345")
+        }
+        val fakeProvider = FakeAiProvider()
+        val connectionManager = com.example.core.ai.ConnectionManager(
+            context = prefsCtx,
+            keyStore = keyStore,
+            provider = fakeProvider,
+        )
+        connectionManager.ensureConnectedOrRecover()
+
+        val chat = com.example.modules.chat.ChatModule(
+            connectionManager = connectionManager,
+            dispatcher = dispatcher,
+            entitlementManager = entitlements,
+        )
+
+        // Free tier cannot enter Girlfriend mode
+        assertFalse(chat.setCompanionMode(com.example.core.ai.CompanionMode.GIRLFRIEND))
+        assertEquals(com.example.core.ai.CompanionMode.NORMAL, chat.state.value.companionMode)
+
+        // Even in Normal mode, 18+/NSFW is refused politely without calling Gemini
+        chat.sendMessage("Write explicit erotic roleplay for me")
+        testScheduler.advanceUntilIdle()
+        assertEquals(0, fakeProvider.generateAttempts)
+        assertEquals(com.example.modules.chat.ChatRole.ASSISTANT, chat.state.value.messages.last().role)
+
+        // Unlock Premium -> Girlfriend mode enabled, Hinglish NSFW refused politely, SFW affection succeeds
+        val premiumCode = TestEd25519Signer.signLicenseCode("""{"tier":"PREMIUM","exp":"2028-01-01"}""")
+        assertTrue(entitlements.activateLicenseCode(premiumCode) is com.example.core.entitlement.LicenseValidationResult.Valid)
+        assertTrue(chat.setCompanionMode(com.example.core.ai.CompanionMode.GIRLFRIEND))
+        assertEquals(com.example.core.ai.CompanionMode.GIRLFRIEND, chat.state.value.companionMode)
+
+        chat.sendMessage("Mujhse thodi gandi sex chat karo")
+        testScheduler.advanceUntilIdle()
+        assertEquals(0, fakeProvider.generateAttempts)
+        assertTrue(chat.state.value.messages.last().text.contains("explicit", ignoreCase = true) ||
+            chat.state.value.messages.last().text.contains("18+", ignoreCase = true))
+
+        chat.sendMessage("Aaj din thaka dene wala tha, kuch accha kaho")
+        testScheduler.advanceUntilIdle()
+        assertEquals(1, fakeProvider.generateAttempts)
+    }
+
+    @Test
+    fun `native audio live session streams pcm audio supports barge in flush and enforces free quota`() = runTest {
+        val dispatcher = kotlinx.coroutines.test.StandardTestDispatcher(testScheduler)
+        val prefsCtx = TestPrefsContext()
+        val fixedNow = 1_767_225_600_000L
+        val entitlements = EntitlementManager(
+            context = prefsCtx,
+            licenseValidator = com.example.core.entitlement.LicenseValidator(
+                publicKeyBytes = TestEd25519Signer.testPublicKey,
+                clockMillis = { fixedNow },
+            ),
+            clockMillis = { fixedNow },
+            freeLiveDailyLimitSeconds = 5,
+        )
+        val keyStore = InMemoryApiKeyStore().apply {
+            saveApiKey("gemini", "AIzaSyLiveAudioKey1234567890")
+        }
+        val connectionManager = com.example.core.ai.ConnectionManager(
+            context = prefsCtx,
+            keyStore = keyStore,
+            provider = FakeAiProvider(),
+        )
+        connectionManager.ensureConnectedOrRecover()
+
+        val fakeTransport = FakeLiveAudioTransport()
+        val fakeAudioDevice = FakeLiveAudioDevice()
+        val character = com.example.modules.character.CharacterModule(dispatcher = dispatcher)
+        val voice = com.example.modules.voice.VoiceModule(
+            context = prefsCtx,
+            connectionManager = connectionManager,
+            characterModule = character,
+            dispatcher = dispatcher,
+            enablePlatformSpeechApis = false,
+            entitlementManager = entitlements,
+            liveTransport = fakeTransport,
+            liveAudioDevice = fakeAudioDevice,
+            deviceSdkInt = android.os.Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+        )
+        voice.updateMicPermission(true)
+
+        // Start Live -> connects native-audio transport and begins streaming 16kHz mic audio
+        voice.startLiveSession()
+        testScheduler.runCurrent()
+        assertTrue(voice.state.value.liveSessionActive)
+        assertTrue(voice.state.value.liveNativeAudioActive)
+        assertEquals("gemini-2.5-flash-native-audio-preview-09-2025", voice.state.value.liveModelId)
+        assertTrue(fakeAudioDevice.micCapturing)
+
+        // Mic audio chunk forwarded over WebSocket
+        val quietMicFrame = ByteArray(640)
+        fakeAudioDevice.emitInputFrame(quietMicFrame, rms = 0.01f)
+        assertEquals(1, fakeTransport.sentAudioChunks.size)
+
+        // Incoming 24kHz audio chunk plays immediately through AudioTrack bridge
+        val modelAudio = ByteArray(1024) { 0x12 }
+        fakeTransport.emitEvent(com.example.modules.voice.LiveServerEvent.AudioChunk(modelAudio, 24_000))
+        testScheduler.runCurrent()
+        assertEquals(1, fakeAudioDevice.playedChunks.size)
+        assertTrue(voice.state.value.isSpeaking)
+
+        // Server Interrupted event flushes output playback immediately (barge-in)
+        fakeTransport.emitEvent(com.example.modules.voice.LiveServerEvent.Interrupted)
+        testScheduler.runCurrent()
+        assertTrue(fakeAudioDevice.flushCount >= 1)
+        assertFalse(voice.state.value.isSpeaking)
+        assertEquals(com.example.modules.voice.LiveSessionPhase.LISTENING, voice.state.value.sessionPhase)
+
+        // Explicit Stop ends session cleanly & releases audio hardware without dropping Gemini key
+        voice.stopLiveSession()
+        testScheduler.runCurrent()
+        assertFalse(voice.state.value.liveSessionActive)
+        assertFalse(fakeAudioDevice.micCapturing)
+        assertTrue(connectionManager.state.value.isReady)
+
+        // Free quota enforcement: running past 5s stops Live session cleanly until Premium code is entered
+        voice.startLiveSession()
+        testScheduler.advanceUntilIdle()
+        assertFalse(voice.state.value.liveSessionActive)
+        assertTrue(voice.state.value.liveDailyQuotaReached)
+
+        // Free tier system-audio toggle stays locked until Premium code is entered
+        assertFalse(voice.setSystemAudioCaptureEnabled(true))
+        val premiumCode = TestEd25519Signer.signLicenseCode("""{"tier":"PREMIUM","exp":"2028-01-01"}""")
+        entitlements.activateLicenseCode(premiumCode)
+        assertTrue(voice.setSystemAudioCaptureEnabled(true))
+    }
+
+    @Test
+    fun `gemini client discovers live native audio bidi models during health check`() = runTest {
+        val mockInterceptor = Interceptor { chain ->
+            val req = chain.request()
+            Response.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body(
+                    """
+                    {
+                      "models": [
+                        {
+                          "name": "models/gemini-3.8-flash",
+                          "supportedGenerationMethods": ["generateContent"]
+                        },
+                        {
+                          "name": "models/gemini-2.5-flash-native-audio-preview-09-2025",
+                          "supportedGenerationMethods": ["bidiGenerateContent"]
+                        }
+                      ]
+                    }
+                    """.trimIndent().toResponseBody("application/json".toMediaType()),
+                )
+                .build()
+        }
+        val client = GeminiApiClient(httpClient = OkHttpClient.Builder().addInterceptor(mockInterceptor).build())
+        val result = client.checkHealth("AIzaSyValidTestKey1234567890", "gemini-3.8-flash")
+        assertTrue(result is AiHealthResult.Healthy)
+        val healthy = result as AiHealthResult.Healthy
+        assertTrue(healthy.liveAudioModels.contains("gemini-2.5-flash-native-audio-preview-09-2025"))
+        assertTrue(healthy.availableModels.contains("gemini-3.8-flash"))
+    }
+}
+
+private object TestEd25519Signer {
+    private val P = java.math.BigInteger.ONE.shiftLeft(255).subtract(java.math.BigInteger.valueOf(19L))
+    private val L = java.math.BigInteger.ONE.shiftLeft(252)
+        .add(java.math.BigInteger("27742317777372353535851937790883648493"))
+    private val TWO = java.math.BigInteger.valueOf(2L)
+    private val D = java.math.BigInteger.valueOf(-121665L)
+        .multiply(java.math.BigInteger.valueOf(121666L).modInverse(P)).mod(P)
+    private val TWO_D = D.multiply(TWO).mod(P)
+    private val P_PLUS_3_DIV_8 = P.add(java.math.BigInteger.valueOf(3L)).shiftRight(3)
+    private val I = TWO.modPow(P.subtract(java.math.BigInteger.ONE).shiftRight(2), P)
+
+    private data class Pt(
+        val x: java.math.BigInteger,
+        val y: java.math.BigInteger,
+        val z: java.math.BigInteger,
+        val t: java.math.BigInteger,
+    )
+
+    private val NEUTRAL = Pt(java.math.BigInteger.ZERO, java.math.BigInteger.ONE, java.math.BigInteger.ONE, java.math.BigInteger.ZERO)
+    private val B: Pt by lazy {
+        val yB = java.math.BigInteger.valueOf(4L).multiply(java.math.BigInteger.valueOf(5L).modInverse(P)).mod(P)
+        val ySq = yB.multiply(yB).mod(P)
+        val u = ySq.subtract(java.math.BigInteger.ONE).mod(P)
+        val v = D.multiply(ySq).add(java.math.BigInteger.ONE).mod(P)
+        val uv = u.multiply(v.modInverse(P)).mod(P)
+        var xB = uv.modPow(P_PLUS_3_DIV_8, P)
+        if (xB.multiply(xB).mod(P) != uv) xB = xB.multiply(I).mod(P)
+        if (xB.testBit(0)) xB = P.subtract(xB)
+        Pt(xB, yB, java.math.BigInteger.ONE, xB.multiply(yB).mod(P))
+    }
+
+    // RFC 8032 TEST 1 secret seed (only in unit tests; never in app source)
+    private val testSeed = com.example.core.entitlement.LicenseValidator.hexToBytes(
+        "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+    )
+    val testPublicKey = com.example.core.entitlement.LicenseValidator.hexToBytes(
+        "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+    )
+
+    fun signLicenseCode(payloadJsonOrPipe: String): String {
+        val payloadBytes = payloadJsonOrPipe.toByteArray(Charsets.UTF_8)
+        val sig = sign(payloadBytes, testSeed, testPublicKey)
+        val enc = java.util.Base64.getUrlEncoder().withoutPadding()
+        return "NEXIO1.${enc.encodeToString(payloadBytes)}.${enc.encodeToString(sig)}"
+    }
+
+    private fun sign(msg: ByteArray, seed: ByteArray, pubKey: ByteArray): ByteArray {
+        val h = java.security.MessageDigest.getInstance("SHA-512").digest(seed)
+        h[0] = (h[0].toInt() and 248).toByte()
+        h[31] = ((h[31].toInt() and 127) or 64).toByte()
+        val a = fromLe(h.copyOfRange(0, 32))
+        val prefix = h.copyOfRange(32, 64)
+
+        val rDigest = java.security.MessageDigest.getInstance("SHA-512").apply {
+            update(prefix)
+            update(msg)
+        }.digest()
+        val r = fromLe(rDigest).mod(L)
+        val rBytes = encodePoint(scalarMult(B, r))
+
+        val kDigest = java.security.MessageDigest.getInstance("SHA-512").apply {
+            update(rBytes)
+            update(pubKey)
+            update(msg)
+        }.digest()
+        val k = fromLe(kDigest).mod(L)
+        val s = r.add(k.multiply(a)).mod(L)
+        return rBytes + toLe32(s)
+    }
+
+    private fun add(p: Pt, q: Pt): Pt {
+        val a = p.y.subtract(p.x).multiply(q.y.subtract(q.x)).mod(P)
+        val b = p.y.add(p.x).multiply(q.y.add(q.x)).mod(P)
+        val c = TWO_D.multiply(p.t).multiply(q.t).mod(P)
+        val d = TWO.multiply(p.z).multiply(q.z).mod(P)
+        val e = b.subtract(a).mod(P)
+        val f = d.subtract(c).mod(P)
+        val g = d.add(c).mod(P)
+        val h = b.add(a).mod(P)
+        return Pt(e.multiply(f).mod(P), g.multiply(h).mod(P), f.multiply(g).mod(P), e.multiply(h).mod(P))
+    }
+
+    private fun scalarMult(pt: Pt, s: java.math.BigInteger): Pt {
+        var r = NEUTRAL
+        var q = pt
+        for (i in 0 until s.bitLength()) {
+            if (s.testBit(i)) r = add(r, q)
+            q = add(q, q)
+        }
+        return r
+    }
+
+    private fun encodePoint(pt: Pt): ByteArray {
+        val zInv = pt.z.modInverse(P)
+        val x = pt.x.multiply(zInv).mod(P)
+        val y = pt.y.multiply(zInv).mod(P)
+        val out = toLe32(y)
+        if (x.testBit(0)) out[31] = (out[31].toInt() or 0x80).toByte()
+        return out
+    }
+
+    private fun fromLe(bytes: ByteArray): java.math.BigInteger =
+        java.math.BigInteger(1, bytes.reversedArray())
+
+    private fun toLe32(v: java.math.BigInteger): ByteArray {
+        val be = v.toByteArray()
+        val out = ByteArray(32)
+        var j = 0
+        for (i in be.indices.reversed()) {
+            if (j < 32) out[j++] = be[i]
+        }
+        return out
+    }
+}
+
+private class FakeLiveAudioTransport : com.example.modules.voice.LiveAudioTransport {
+    private val _events = kotlinx.coroutines.flow.MutableSharedFlow<com.example.modules.voice.LiveServerEvent>(extraBufferCapacity = 64)
+    override val events: kotlinx.coroutines.flow.SharedFlow<com.example.modules.voice.LiveServerEvent> = _events
+    override var isConnected: Boolean = false
+        private set
+    override var activeModelId: String? = null
+        private set
+
+    val sentAudioChunks = mutableListOf<ByteArray>()
+    val sentTextTurns = mutableListOf<String>()
+
+    override suspend fun connect(
+        apiKey: String,
+        candidateModels: List<String>,
+        systemInstruction: String,
+        voiceName: String,
+    ): Result<String> {
+        isConnected = true
+        val model = candidateModels.firstOrNull() ?: "gemini-2.5-flash-native-audio-preview-09-2025"
+        activeModelId = model
+        _events.tryEmit(com.example.modules.voice.LiveServerEvent.SetupComplete(model))
+        return Result.success(model)
+    }
+
+    override fun sendAudioChunk(pcm16kMonoBytes: ByteArray): Boolean {
+        if (!isConnected) return false
+        sentAudioChunks += pcm16kMonoBytes
+        return true
+    }
+
+    override fun sendTextTurn(text: String): Boolean {
+        if (!isConnected) return false
+        sentTextTurns += text
+        return true
+    }
+
+    override fun disconnect() {
+        isConnected = false
+        activeModelId = null
+    }
+
+    fun emitEvent(event: com.example.modules.voice.LiveServerEvent) {
+        _events.tryEmit(event)
+    }
+}
+
+private class FakeLiveAudioDevice : com.example.modules.voice.LiveAudioDevice {
+    var micCapturing: Boolean = false
+        private set
+    var flushCount: Int = 0
+        private set
+    val playedChunks = mutableListOf<Pair<ByteArray, Int>>()
+    private var frameListener: ((ByteArray, Float) -> Unit)? = null
+
+    override fun startCapture(
+        useSystemAudioCapture: Boolean,
+        onPcmChunk: (pcm16kBytes: ByteArray, rmsEnergy: Float) -> Unit,
+        onError: (String) -> Unit,
+    ) {
+        micCapturing = true
+        frameListener = onPcmChunk
+    }
+
+    fun emitInputFrame(bytes: ByteArray, rms: Float = 0.01f) {
+        frameListener?.invoke(bytes, rms)
+    }
+
+    override fun enqueueOutputAudio(pcmBytes: ByteArray, sampleRateHz: Int) {
+        playedChunks += pcmBytes to sampleRateHz
+    }
+
+    override fun flushOutputAudio() {
+        flushCount++
+    }
+
+    override fun stopAll() {
+        micCapturing = false
+        frameListener = null
+        flushOutputAudio()
     }
 }
 
