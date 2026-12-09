@@ -4,6 +4,8 @@ import android.app.Application
 import com.example.core.ai.ConnectionManager
 import com.example.core.ai.GeminiApiClient
 import com.example.core.entitlement.EntitlementManager
+import com.example.core.entitlement.FirestoreEntitlementRepository
+import com.example.core.entitlement.GoogleAuthManager
 import com.example.core.security.AndroidKeystoreApiKeyStore
 import com.example.core.security.ApiKeyStore
 import com.example.modules.automation.AutomationModule
@@ -11,6 +13,8 @@ import com.example.modules.character.CharacterModule
 import com.example.modules.chat.ChatModule
 import com.example.modules.ownervoice.OwnerVoiceModule
 import com.example.modules.taskagent.TaskAgentModule
+import com.example.modules.voice.OrbController
+import com.example.modules.voice.OrbOverlayService
 import com.example.modules.voice.VoiceModule
 import com.example.ui.theme.ThemeController
 
@@ -28,6 +32,15 @@ class NexioApplication : Application() {
         private set
 
     lateinit var entitlementManager: EntitlementManager
+        private set
+
+    lateinit var googleAuthManager: GoogleAuthManager
+        private set
+
+    lateinit var firestoreEntitlementRepository: FirestoreEntitlementRepository
+        private set
+
+    lateinit var orbController: OrbController
         private set
 
     lateinit var chatModule: ChatModule
@@ -75,6 +88,9 @@ class NexioApplication : Application() {
             userProfileStore = userProfileStore,
         )
         entitlementManager = EntitlementManager(this)
+        googleAuthManager = GoogleAuthManager(this)
+        firestoreEntitlementRepository = FirestoreEntitlementRepository(this)
+        orbController = OrbController(this)
 
         audioFilterEngine = com.example.modules.voice.AudioFilterEngine()
         characterModule = CharacterModule()
@@ -116,19 +132,29 @@ class NexioApplication : Application() {
             rulesEngine = automationRulesEngine,
         )
         taskAgentModule = TaskAgentModule(connectionManager)
+
+        if (orbController.state.value.orbEnabled && !OrbOverlayService.isRunning) {
+            OrbOverlayService.start(this).onFailure {
+                orbController.setOrbEnabled(false)
+            }
+        }
     }
 
     fun onAppBackgrounded() {
-        if (::voiceModule.isInitialized) {
+        val keepLiveInOrbService = ::voiceModule.isInitialized &&
+            voiceModule.isOverlayServiceOwningLive() &&
+            voiceModule.state.value.liveSessionActive
+
+        if (::voiceModule.isInitialized && !keepLiveInOrbService) {
             voiceModule.onAppBackgrounded()
         }
-        if (::ownerVoiceModule.isInitialized) {
+        if (::ownerVoiceModule.isInitialized && !keepLiveInOrbService) {
             ownerVoiceModule.onAppBackgrounded()
         }
         if (::characterModule.isInitialized) {
             characterModule.onAppBackgrounded()
         }
-        if (::audioFilterEngine.isInitialized) {
+        if (::audioFilterEngine.isInitialized && !keepLiveInOrbService) {
             audioFilterEngine.resetSessionBuffers()
         }
         if (::youTubeAutomationModule.isInitialized) {

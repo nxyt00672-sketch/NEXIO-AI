@@ -2,13 +2,20 @@ package com.example.ui.theme
 
 import androidx.compose.ui.graphics.Color
 
-// NEXIO AI Brand Palette — Cyan / Cobalt / Violet Circuit Glow
+// NEXIO AI Brand Palette — Base & 6 Accent Color Presets
 val NexioCyanBright = Color(0xFF22D3EE)
 val NexioCyanOcean = Color(0xFF0891B2)
 val NexioCobaltBright = Color(0xFF60A5FA)
 val NexioCobaltDeep = Color(0xFF1D4ED8)
 val NexioVioletBright = Color(0xFFA78BFA)
 val NexioVioletRoyal = Color(0xFF6D28D9)
+
+val NexioEmeraldBright = Color(0xFF34D399)
+val NexioEmeraldDeep = Color(0xFF059669)
+val NexioRoseBright = Color(0xFFFB7185)
+val NexioRoseDeep = Color(0xFFE11D48)
+val NexioAmberBright = Color(0xFFFBBF24)
+val NexioAmberDeep = Color(0xFFD97706)
 
 // Dark Surfaces
 val DarkBackground = Color(0xFF040916)

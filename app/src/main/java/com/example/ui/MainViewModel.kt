@@ -1,14 +1,22 @@
 package com.example.ui
 
+import android.app.Activity
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
 import com.example.core.ai.CompanionMode
 import com.example.core.ai.ConnectionManager
 import com.example.core.ai.ConnectionUiState
+import com.example.core.entitlement.CodeRedeemOutcome
 import com.example.core.entitlement.EntitlementManager
 import com.example.core.entitlement.EntitlementState
 import com.example.core.entitlement.FeatureGate
+import com.example.core.entitlement.FirestoreEntitlementRepository
+import com.example.core.entitlement.GoogleAuthManager
 import com.example.core.entitlement.LicenseValidationResult
+import com.example.core.entitlement.ServerEntitlementSyncOutcome
+import com.example.core.permissions.NexioPermissionHelper
 import com.example.core.profile.UserProfileState
 import com.example.core.profile.UserProfileStore
 import com.example.modules.automation.AutomationModule
@@ -27,20 +35,30 @@ import com.example.modules.ownervoice.OwnerVoiceModule
 import com.example.modules.ownervoice.OwnerVoiceState
 import com.example.modules.taskagent.TaskAgentModule
 import com.example.modules.taskagent.TaskAgentUiState
+import com.example.modules.voice.OrbController
+import com.example.modules.voice.OrbOverlayService
+import com.example.modules.voice.OrbUiState
 import com.example.modules.voice.VoiceModule
 import com.example.modules.voice.VoiceUiState
+import com.example.ui.theme.AccentPreset
 import com.example.ui.theme.ThemeController
 import com.example.ui.theme.ThemeMode
 import com.example.ui.theme.ThemeState
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
 
 class MainViewModel(
     private val themeController: ThemeController,
     private val userProfileStore: UserProfileStore,
     private val connectionManager: ConnectionManager,
     private val entitlementManager: EntitlementManager,
+    private val googleAuthManager: GoogleAuthManager,
+    private val firestoreEntitlementRepository: FirestoreEntitlementRepository,
+    private val orbController: OrbController,
     val chatModule: ChatModule,
     val voiceModule: VoiceModule,
     val ownerVoiceModule: OwnerVoiceModule,
@@ -56,6 +74,7 @@ class MainViewModel(
     val userProfileState: StateFlow<UserProfileState> = userProfileStore.state
     val connectionState: StateFlow<ConnectionUiState> = connectionManager.state
     val entitlementState: StateFlow<EntitlementState> = entitlementManager.state
+    val orbState: StateFlow<OrbUiState> = orbController.state
     val chatState: StateFlow<ChatUiState> = chatModule.state
     val voiceState: StateFlow<VoiceUiState> = voiceModule.state
     val ownerVoiceState: StateFlow<OwnerVoiceState> = ownerVoiceModule.state
@@ -68,6 +87,28 @@ class MainViewModel(
 
     private val _showBrandIntro = MutableStateFlow(true)
     val showBrandIntro: StateFlow<Boolean> = _showBrandIntro.asStateFlow()
+
+    private var entitlementObserverJob: Job? = null
+    private var serverSyncJob: Job? = null
+
+    init {
+        viewModelScope.launch {
+            googleAuthManager.authStateFlow().collectLatest { identity ->
+                entitlementObserverJob?.cancel()
+                entitlementManager.updateSignedInAccount(identity?.uid, identity?.email)
+                if (identity != null) {
+                    syncEntitlementWithServer(userTriggered = false)
+                    entitlementObserverJob = viewModelScope.launch {
+                        firestoreEntitlementRepository.observeOwnEntitlement(identity.uid).collect {
+                            syncEntitlementWithServer(userTriggered = false)
+                        }
+                    }
+                } else {
+                    enforceProGatesIfDowngraded()
+                }
+            }
+        }
+    }
 
     fun finishBrandIntro() {
         _showBrandIntro.value = false
@@ -94,6 +135,7 @@ class MainViewModel(
     }
 
     fun setThemeMode(mode: ThemeMode) = themeController.setThemeMode(mode)
+    fun setAccentPreset(accent: AccentPreset) = themeController.setAccentPreset(accent)
     fun cycleThemeMode() = themeController.cycleThemeMode()
     fun saveAndTestApiKey(rawKey: String) {
         connectionManager.saveApiKey(rawKey, testImmediately = true)
@@ -102,14 +144,151 @@ class MainViewModel(
     fun clearApiKey() = connectionManager.clearApiKey()
     fun selectModel(modelId: String) = connectionManager.selectModel(modelId)
 
+    fun signInWithGoogle(activity: Activity) {
+        if (entitlementManager.state.value.authBusy) return
+        viewModelScope.launch {
+            entitlementManager.setAuthBusy(true)
+            val result = googleAuthManager.signInWithGoogle(activity)
+            result.onSuccess { identity ->
+                entitlementManager.updateSignedInAccount(identity.uid, identity.email)
+                entitlementManager.setAuthBusy(false)
+                syncEntitlementWithServer(userTriggered = false)
+            }.onFailure { err ->
+                entitlementManager.setAuthBusy(false, err.message ?: "Google Sign-In failed.")
+            }
+        }
+    }
+
+    fun attemptAutoSignInIfNeeded(activity: Activity) {
+        if (googleAuthManager.currentIdentity() != null) return
+        if (!entitlementManager.state.value.isSignedIn) return
+        viewModelScope.launch {
+            googleAuthManager.attemptAutoSignIn(activity)
+        }
+    }
+
+    fun signOut() {
+        viewModelScope.launch {
+            entitlementManager.setAuthBusy(true)
+            googleAuthManager.signOut {
+                entitlementObserverJob?.cancel()
+                entitlementObserverJob = null
+                serverSyncJob?.cancel()
+                serverSyncJob = null
+            }
+            entitlementManager.updateSignedInAccount(null, null)
+            entitlementManager.setAuthBusy(false)
+            enforceProGatesIfDowngraded()
+        }
+    }
+
+    fun syncEntitlementWithServer(userTriggered: Boolean = true) {
+        val identity = googleAuthManager.currentIdentity()
+        if (identity == null) {
+            if (userTriggered) {
+                entitlementManager.setAuthBusy(false, "Sign in with Google first to sync Pro.")
+            }
+            return
+        }
+        serverSyncJob?.cancel()
+        serverSyncJob = viewModelScope.launch {
+            entitlementManager.setSyncBusy(true)
+            val deviceId = entitlementManager.getOrCreateDeviceId()
+            when (val outcome = firestoreEntitlementRepository.syncWithServerTime(identity.uid, deviceId)) {
+                is ServerEntitlementSyncOutcome.ActivePro -> {
+                    entitlementManager.applyServerEntitlement(
+                        uid = identity.uid,
+                        email = identity.email,
+                        serverNowMillis = outcome.serverNowMillis,
+                        expiresAtMillis = outcome.expiresAtMillis,
+                        deviceIds = outcome.deviceIds,
+                        lastCode = outcome.lastCode,
+                    )
+                }
+                is ServerEntitlementSyncOutcome.ExpiredPro -> {
+                    entitlementManager.markServerProExpired(identity.uid, identity.email)
+                }
+                is ServerEntitlementSyncOutcome.NoEntitlement -> {
+                    entitlementManager.markServerNoEntitlement(identity.uid, identity.email)
+                }
+                is ServerEntitlementSyncOutcome.DeviceLimitReached -> {
+                    entitlementManager.markDeviceLimitReached()
+                }
+                is ServerEntitlementSyncOutcome.Failure -> {
+                    entitlementManager.setSyncBusy(false)
+                    if (userTriggered) {
+                        entitlementManager.setRedeemBusy(false, outcome.message)
+                    }
+                }
+            }
+            entitlementManager.setSyncBusy(false)
+            enforceProGatesIfDowngraded()
+        }
+    }
+
+    fun redeemProCode(rawCode: String, onSuccess: () -> Unit = {}) {
+        val trimmed = rawCode.trim()
+        if (trimmed.isEmpty()) {
+            entitlementManager.setRedeemBusy(false, "Please enter a code.")
+            return
+        }
+
+        // Legacy / unit-test offline Ed25519 signature path remains compatible
+        if (trimmed.startsWith("NEXIO1.")) {
+            val res = entitlementManager.activateLicenseCode(trimmed)
+            if (res is LicenseValidationResult.Valid) {
+                onSuccess()
+            }
+            return
+        }
+
+        val identity = googleAuthManager.currentIdentity()
+        if (identity == null) {
+            entitlementManager.setRedeemBusy(false, "Sign in with Google above to redeem this code.")
+            return
+        }
+
+        if (entitlementManager.state.value.redeemBusy) return
+        viewModelScope.launch {
+            entitlementManager.setRedeemBusy(true)
+            val deviceId = entitlementManager.getOrCreateDeviceId()
+            when (
+                val outcome = firestoreEntitlementRepository.redeemCode(
+                    uid = identity.uid,
+                    email = identity.email.orEmpty(),
+                    rawCode = trimmed,
+                    deviceId = deviceId,
+                )
+            ) {
+                is CodeRedeemOutcome.Success -> {
+                    entitlementManager.applyServerEntitlement(
+                        uid = identity.uid,
+                        email = identity.email,
+                        serverNowMillis = outcome.serverNowMillis,
+                        expiresAtMillis = outcome.expiresAtMillis,
+                        deviceIds = outcome.deviceIds,
+                        lastCode = outcome.code,
+                    )
+                    onSuccess()
+                }
+                is CodeRedeemOutcome.Failure -> {
+                    entitlementManager.setRedeemBusy(false, outcome.message)
+                }
+            }
+        }
+    }
+
+    fun setDebugProPreview(enabled: Boolean) {
+        entitlementManager.setDebugProPreview(enabled)
+        enforceProGatesIfDowngraded()
+    }
+
     fun activateLicenseCode(rawCode: String): LicenseValidationResult =
         entitlementManager.activateLicenseCode(rawCode)
 
     fun clearLicense() {
-        chatModule.setCompanionMode(CompanionMode.NORMAL)
-        voiceModule.setCompanionMode(CompanionMode.NORMAL)
-        voiceModule.setSystemAudioCaptureEnabled(false)
         entitlementManager.clearLicense()
+        enforceProGatesIfDowngraded()
     }
 
     fun clearLicenseError() {
@@ -118,6 +297,13 @@ class MainViewModel(
 
     fun refreshEntitlement() {
         entitlementManager.refreshEntitlement()
+        if (googleAuthManager.currentIdentity() != null) {
+            syncEntitlementWithServer(userTriggered = false)
+        }
+        enforceProGatesIfDowngraded()
+    }
+
+    private fun enforceProGatesIfDowngraded() {
         if (!entitlementManager.hasAccess(FeatureGate.GIRLFRIEND_MODE)) {
             chatModule.setCompanionMode(CompanionMode.NORMAL)
             voiceModule.setCompanionMode(CompanionMode.NORMAL)
@@ -136,11 +322,48 @@ class MainViewModel(
         return chatOk && voiceOk
     }
 
+    fun setOrbEnabled(context: Context, enabled: Boolean): OrbToggleOutcome {
+        if (!enabled) {
+            orbController.setOrbEnabled(false, null)
+            OrbOverlayService.stop(context)
+            return OrbToggleOutcome.STOPPED
+        }
+        if (!NexioPermissionHelper.isOverlayGranted(context)) {
+            orbController.setOrbEnabled(false, "Allow Display Over Other Apps to use the floating Orb.")
+            return OrbToggleOutcome.NEEDS_OVERLAY_PERMISSION
+        }
+        if (!NexioPermissionHelper.isMicrophoneGranted(context)) {
+            orbController.setOrbEnabled(false, "Allow Microphone permission so the Orb can run Live voice.")
+            return OrbToggleOutcome.NEEDS_MIC_PERMISSION
+        }
+        orbController.setOrbEnabled(true, null)
+        OrbOverlayService.start(context).onFailure { err ->
+            orbController.setOrbEnabled(false, err.message ?: "Unable to start Floating Orb.")
+            return OrbToggleOutcome.ERROR
+        }
+        return OrbToggleOutcome.STARTED
+    }
+
+    fun setOrbSizeDp(sizeDp: Float) {
+        orbController.setOrbSizeDp(sizeDp)
+    }
+
+    enum class OrbToggleOutcome {
+        STARTED,
+        STOPPED,
+        NEEDS_OVERLAY_PERMISSION,
+        NEEDS_MIC_PERMISSION,
+        ERROR,
+    }
+
     class Factory(
         private val themeController: ThemeController,
         private val userProfileStore: UserProfileStore,
         private val connectionManager: ConnectionManager,
         private val entitlementManager: EntitlementManager,
+        private val googleAuthManager: GoogleAuthManager,
+        private val firestoreEntitlementRepository: FirestoreEntitlementRepository,
+        private val orbController: OrbController,
         private val chatModule: ChatModule,
         private val voiceModule: VoiceModule,
         private val ownerVoiceModule: OwnerVoiceModule,
@@ -158,6 +381,9 @@ class MainViewModel(
                 userProfileStore = userProfileStore,
                 connectionManager = connectionManager,
                 entitlementManager = entitlementManager,
+                googleAuthManager = googleAuthManager,
+                firestoreEntitlementRepository = firestoreEntitlementRepository,
+                orbController = orbController,
                 chatModule = chatModule,
                 voiceModule = voiceModule,
                 ownerVoiceModule = ownerVoiceModule,

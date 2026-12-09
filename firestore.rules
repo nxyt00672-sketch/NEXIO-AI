@@ -1,0 +1,142 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidDeviceList(listVal) {
+      return listVal is list &&
+             listVal.size() <= 2 &&
+             (listVal.size() == 0 || (listVal[0] is string && listVal[0].size() >= 1 && listVal[0].size() <= 128)) &&
+             (listVal.size() < 2 || (listVal[1] is string && listVal[1].size() >= 1 && listVal[1].size() <= 128));
+    }
+
+    function isValidEntitlement(data) {
+      return data.email is string && data.email.size() >= 1 && data.email.size() <= 254 &&
+             data.plan == 'pro' &&
+             data.expiresAt is timestamp &&
+             isValidDeviceList(data.deviceIds) &&
+             (!('lastCode' in data) || (data.lastCode is string && data.lastCode.size() >= 1 && data.lastCode.size() <= 64)) &&
+             (!('updatedAt' in data) || (data.updatedAt is timestamp && data.updatedAt <= request.time));
+    }
+
+    function isValidCodeRedeemWrite(uid, codeDoc, afterCodeDoc) {
+      return codeDoc.data.get('usedBy', null) == null &&
+             codeDoc.data.durationDays is int &&
+             codeDoc.data.durationDays >= 1 &&
+             codeDoc.data.durationDays <= 365 &&
+             afterCodeDoc.data.usedBy == uid &&
+             incoming().expiresAt >= request.time + duration.value(codeDoc.data.durationDays, 'd') - duration.value(5, 'm') &&
+             incoming().expiresAt <= request.time + duration.value(codeDoc.data.durationDays, 'd') + duration.value(5, 'm');
+    }
+
+    match /entitlements/{uid} {
+      // User reads ONLY their own entitlement document (never list other users)
+      allow get: if isSignedIn() && isValidId(uid) && request.auth.uid == uid;
+      allow list: if false;
+
+      // User can ONLY create their entitlement doc via an atomic single-use code transaction
+      allow create: if isSignedIn() &&
+                       isValidId(uid) &&
+                       request.auth.uid == uid &&
+                       isValidEntitlement(incoming()) &&
+                       incoming().keys().hasAll(['email', 'plan', 'expiresAt', 'deviceIds', 'lastCode', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['email', 'plan', 'expiresAt', 'deviceIds', 'lastCode', 'updatedAt']) &&
+                       incoming().updatedAt is timestamp &&
+                       incoming().updatedAt <= request.time &&
+                       isValidId(incoming().lastCode) &&
+                       exists(/databases/$(database)/documents/codes/$(incoming().lastCode)) &&
+                       isValidCodeRedeemWrite(
+                         uid,
+                         get(/databases/$(database)/documents/codes/$(incoming().lastCode)),
+                         getAfter(/databases/$(database)/documents/codes/$(incoming().lastCode))
+                       );
+
+      // User can NEVER write plan or expiresAt directly; only:
+      // 1) register/sync deviceIds (max 2) without changing plan/expiresAt/email, OR
+      // 2) atomically redeem a new unused code
+      allow update: if isSignedIn() &&
+                       isValidId(uid) &&
+                       request.auth.uid == uid &&
+                       isValidEntitlement(incoming()) &&
+                       incoming().updatedAt is timestamp &&
+                       incoming().updatedAt <= request.time && (
+                         (
+                           incoming().plan == existing().plan &&
+                           incoming().expiresAt == existing().expiresAt &&
+                           incoming().email == existing().email &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['deviceIds', 'updatedAt'])
+                         ) ||
+                         (
+                           incoming().keys().hasAll(['email', 'plan', 'expiresAt', 'deviceIds', 'lastCode', 'updatedAt']) &&
+                           incoming().keys().hasOnly(['email', 'plan', 'expiresAt', 'deviceIds', 'lastCode', 'updatedAt']) &&
+                           isValidId(incoming().lastCode) &&
+                           exists(/databases/$(database)/documents/codes/$(incoming().lastCode)) &&
+                           isValidCodeRedeemWrite(
+                             uid,
+                             get(/databases/$(database)/documents/codes/$(incoming().lastCode)),
+                             getAfter(/databases/$(database)/documents/codes/$(incoming().lastCode))
+                           )
+                         )
+                       );
+
+      allow delete: if false;
+    }
+
+    match /codes/{code} {
+      // Signed-in users can look up a single code directly by ID; listing/scraping is forbidden
+      allow get: if isSignedIn() && isValidId(code);
+      allow list: if false;
+      allow create, delete: if false;
+
+      // Single-use claim: only allowed when previously unused and paired atomically with entitlements/{uid}
+      allow update: if isSignedIn() &&
+                       isValidId(code) &&
+                       existing().get('usedBy', null) == null &&
+                       incoming().keys().hasAll(['durationDays', 'usedBy', 'usedAt']) &&
+                       incoming().durationDays == existing().durationDays &&
+                       incoming().durationDays is int &&
+                       incoming().durationDays >= 1 &&
+                       incoming().durationDays <= 365 &&
+                       incoming().usedBy == request.auth.uid &&
+                       incoming().usedAt is timestamp &&
+                       incoming().usedAt <= request.time &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['usedBy', 'usedAt']) &&
+                       existsAfter(/databases/$(database)/documents/entitlements/$(request.auth.uid)) &&
+                       getAfter(/databases/$(database)/documents/entitlements/$(request.auth.uid)).data.plan == 'pro' &&
+                       getAfter(/databases/$(database)/documents/entitlements/$(request.auth.uid)).data.lastCode == code;
+    }
+
+    match /clock_probes/{uid} {
+      allow get: if isSignedIn() && isValidId(uid) && request.auth.uid == uid;
+      allow list: if false;
+      allow create, update: if isSignedIn() &&
+                               isValidId(uid) &&
+                               request.auth.uid == uid &&
+                               incoming().keys().hasAll(['serverNow']) &&
+                               incoming().keys().hasOnly(['serverNow']) &&
+                               incoming().serverNow is timestamp &&
+                               incoming().serverNow <= request.time;
+      allow delete: if false;
+    }
+  }
+}

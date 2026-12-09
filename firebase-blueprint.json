@@ -1,0 +1,87 @@
+{
+  "entities": {
+    "Entitlement": {
+      "title": "Entitlement",
+      "description": "Per-user 30-day Pro entitlement synced against Firestore server timestamps and bounded to at most 2 devices.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "description": "Google account email associated with this entitlement."
+        },
+        "plan": {
+          "type": "string",
+          "enum": ["pro"],
+          "description": "Active paid/redeemed tier identifier ('pro')."
+        },
+        "expiresAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server-validated Firestore Timestamp when Pro expires."
+        },
+        "deviceIds": {
+          "type": "array",
+          "description": "Bounded list (max 2) of installation device IDs registered for this Pro entitlement."
+        },
+        "lastCode": {
+          "type": "string",
+          "description": "Single-use promo/license code document ID redeemed for this entitlement."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest update (FieldValue.serverTimestamp())."
+        }
+      },
+      "required": ["email", "plan", "expiresAt", "deviceIds"]
+    },
+    "RedeemCode": {
+      "title": "RedeemCode",
+      "description": "Single-use Pro activation code managed by project owner and redeemed atomically via transaction.",
+      "type": "object",
+      "properties": {
+        "durationDays": {
+          "type": "integer",
+          "description": "Number of Pro days granted (default 30)."
+        },
+        "usedBy": {
+          "type": "string",
+          "description": "UID of the user who redeemed the code, or null while unused."
+        },
+        "usedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the code was redeemed (FieldValue.serverTimestamp())."
+        }
+      },
+      "required": ["durationDays"]
+    },
+    "ClockProbe": {
+      "title": "ClockProbe",
+      "description": "Per-user server timestamp probe document used to read Firestore server time without trusting the device clock.",
+      "type": "object",
+      "properties": {
+        "serverNow": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Latest Firestore serverTimestamp() anchor."
+        }
+      },
+      "required": ["serverNow"]
+    }
+  },
+  "firestore": {
+    "/entitlements/{uid}": {
+      "schema": { "$ref": "#/entities/Entitlement" },
+      "description": "User-scoped Pro entitlement document readable only by its owner."
+    },
+    "/codes/{code}": {
+      "schema": { "$ref": "#/entities/RedeemCode" },
+      "description": "Single-use Pro redemption codes claimable once in an atomic transaction with /entitlements/{uid}."
+    },
+    "/clock_probes/{uid}": {
+      "schema": { "$ref": "#/entities/ClockProbe" },
+      "description": "User-scoped server clock probe to evaluate Pro expiration strictly by server time."
+    }
+  }
+}

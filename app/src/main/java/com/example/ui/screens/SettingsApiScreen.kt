@@ -1,6 +1,8 @@
 package com.example.ui.screens
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,11 +20,16 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material.icons.rounded.Badge
+import androidx.compose.material.icons.rounded.BlurOn
 import androidx.compose.material.icons.rounded.Cake
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Key
@@ -44,8 +51,11 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -54,6 +64,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -63,6 +75,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import com.example.BuildConfig
 import com.example.core.ai.AiError
 import com.example.core.ai.ConnectionStatus
 import com.example.core.ai.ConnectionUiState
@@ -70,14 +83,18 @@ import com.example.core.architecture.NexioRolloutPlan
 import com.example.core.architecture.RolloutPhase
 import com.example.core.entitlement.EntitlementState
 import com.example.core.entitlement.FeatureGate
+import com.example.core.entitlement.ProSource
 import com.example.core.permissions.NexioPermissionType
 import com.example.core.profile.UserProfileState
+import com.example.modules.voice.OrbUiState
 import com.example.ui.components.ConnectionStatusPill
 import com.example.ui.components.EntitlementBadge
 import com.example.ui.components.NexioGlassCard
 import com.example.ui.components.NexioSectionHeader
 import com.example.ui.components.PermissionItemCard
+import com.example.ui.components.ProEndedRenewCard
 import com.example.ui.components.rememberNexioPermissionCoordinator
+import com.example.ui.theme.AccentPreset
 import com.example.ui.theme.LocalNexioColors
 import com.example.ui.theme.ThemeMode
 import java.text.SimpleDateFormat
@@ -90,12 +107,21 @@ fun SettingsApiScreen(
     connectionState: ConnectionUiState,
     entitlementState: EntitlementState,
     themeMode: ThemeMode,
+    accentPreset: AccentPreset = AccentPreset.CYAN,
+    orbState: OrbUiState = OrbUiState(),
     userProfileState: UserProfileState = UserProfileState(),
     onSaveAndTestKey: (String) -> Unit,
     onTestConnection: () -> Unit,
     onClearKey: () -> Unit,
     onSelectModel: (String) -> Unit,
     onSelectThemeMode: (ThemeMode) -> Unit,
+    onSelectAccentPreset: (AccentPreset) -> Unit = {},
+    onToggleOrb: (Boolean) -> Unit = {},
+    onChangeOrbSize: (Float) -> Unit = {},
+    onGoogleSignIn: () -> Unit = {},
+    onSignOut: () -> Unit = {},
+    onSyncPro: () -> Unit = {},
+    onToggleDebugProPreview: (Boolean) -> Unit = {},
     onReplayIntro: () -> Unit,
     onOpenLicenseDialog: () -> Unit = {},
     onClearLicense: () -> Unit = {},
@@ -405,11 +431,11 @@ fun SettingsApiScreen(
                 }
             }
 
-            // 4. Theme Controller & Brand Intro
+            // 4. Theme Controller, 6 Accent Presets & Floating Orb
             item {
                 NexioSectionHeader(
                     title = "Appearance",
-                    subtitle = "Theme & brand intro",
+                    subtitle = "Theme & accent color",
                 )
             }
 
@@ -438,6 +464,61 @@ fun SettingsApiScreen(
                             }
                         }
 
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                text = "Accent color · ${accentPreset.label}",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                AccentPreset.entries.forEach { preset ->
+                                    val selected = preset == accentPreset
+                                    Surface(
+                                        onClick = { onSelectAccentPreset(preset) },
+                                        shape = CircleShape,
+                                        color = Color.Transparent,
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .testTag("accent_preset_${preset.name.lowercase()}"),
+                                    ) {
+                                        Box(
+                                            contentAlignment = Alignment.Center,
+                                            modifier = Modifier.fillMaxSize(),
+                                        ) {
+                                            Box(
+                                                contentAlignment = Alignment.Center,
+                                                modifier = Modifier
+                                                    .size(34.dp)
+                                                    .clip(CircleShape)
+                                                    .background(preset.swatchColor)
+                                                    .border(
+                                                        width = if (selected) 2.5.dp else 1.dp,
+                                                        color = if (selected) {
+                                                            MaterialTheme.colorScheme.onSurface
+                                                        } else {
+                                                            nexioColors.glassBorder
+                                                        },
+                                                        shape = CircleShape,
+                                                    ),
+                                            ) {
+                                                if (selected) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.Check,
+                                                        contentDescription = "${preset.label} accent selected",
+                                                        tint = Color.White,
+                                                        modifier = Modifier.size(18.dp),
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         OutlinedButton(
                             onClick = onReplayIntro,
                             modifier = Modifier
@@ -452,6 +533,94 @@ fun SettingsApiScreen(
                             Spacer(modifier = Modifier.size(8.dp))
                             Text("Replay Brand Intro")
                         }
+                    }
+                }
+            }
+
+            // 4a. Floating Orb Settings
+            item {
+                NexioSectionHeader(
+                    title = "Floating Orb",
+                    subtitle = "Tap to talk · Double-tap opens app",
+                )
+            }
+
+            item {
+                NexioGlassCard {
+                    Column(
+                        modifier = Modifier.padding(18.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.BlurOn,
+                                    contentDescription = "Floating Orb",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                )
+                                Column {
+                                    Text(
+                                        text = "Floating Orb",
+                                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                    )
+                                    Text(
+                                        text = if (orbState.orbEnabled) "On · Visible over other apps" else "Off",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                            Switch(
+                                checked = orbState.orbEnabled,
+                                onCheckedChange = onToggleOrb,
+                                modifier = Modifier.testTag("settings_orb_toggle"),
+                            )
+                        }
+
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = "Orb size",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                )
+                                Text(
+                                    text = "${orbState.orbSizeDp.toInt()} dp",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                            }
+                            Slider(
+                                value = orbState.orbSizeDp,
+                                onValueChange = onChangeOrbSize,
+                                valueRange = OrbUiState.MIN_ORB_SIZE_DP..OrbUiState.MAX_ORB_SIZE_DP,
+                                modifier = Modifier.testTag("settings_orb_size_slider"),
+                            )
+                        }
+
+                        if (!orbState.statusNote.isNullOrBlank()) {
+                            Text(
+                                text = orbState.statusNote,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = nexioColors.warning,
+                            )
+                        }
+
+                        Text(
+                            text = "Drag to move and snap to an edge. Drag to bottom X or long-press to hide.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                 }
             }
@@ -567,12 +736,18 @@ fun SettingsApiScreen(
                 }
             }
 
-            // 5. Free vs Premium License (Offline Ed25519 Signature Verification)
+            // 5. Optional Google Sign-In + 30-Day Pro
             item {
                 NexioSectionHeader(
-                    title = "Plan & License",
-                    subtitle = "Offline verified license · Zero ads",
+                    title = "Pro & Account",
+                    subtitle = "Sign-in optional · Free needs no account",
                 )
+            }
+
+            if (entitlementState.proEndedNeedsRenew && !entitlementState.isPro) {
+                item {
+                    ProEndedRenewCard(onRenewClick = onOpenLicenseDialog)
+                }
             }
 
             item {
@@ -586,16 +761,29 @@ fun SettingsApiScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Column {
+                            Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = if (entitlementState.isPro) "Premium Active" else "Free Plan",
+                                    text = if (entitlementState.isPro) {
+                                        "Pro · ${entitlementState.remainingDays ?: 0} days left"
+                                    } else {
+                                        "Free Plan"
+                                    },
                                     style = MaterialTheme.typography.titleMedium,
                                 )
                                 Text(
                                     text = if (entitlementState.isPro) {
-                                        val days = entitlementState.remainingDays ?: 0
-                                        val exp = entitlementState.expiresDateLabel?.let { " · Expires $it" }.orEmpty()
-                                        "$days days left$exp"
+                                        val exp = entitlementState.expiresDateLabel?.let { "Ends $it" }.orEmpty()
+                                        val dev = if (entitlementState.linkedDevicesCount > 0) {
+                                            " · ${entitlementState.linkedDevicesCount}/2 devices"
+                                        } else {
+                                            ""
+                                        }
+                                        val grace = if (entitlementState.proSource == ProSource.OFFLINE_GRACE) {
+                                            " · Offline grace"
+                                        } else {
+                                            ""
+                                        }
+                                        "$exp$dev$grace".trimStart(' ', '·').ifBlank { "30-day Pro active" }
                                     } else {
                                         val rem = entitlementState.freeLiveRemainingSeconds
                                         "Live today: ${rem / 60}m ${rem % 60}s left"
@@ -612,6 +800,79 @@ fun SettingsApiScreen(
                             )
                         }
 
+                        // Optional Google Sign-In status & controls
+                        if (entitlementState.isSignedIn) {
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                                border = BorderStroke(1.dp, nexioColors.glassBorder.copy(alpha = 0.55f)),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier.weight(1f),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.AccountCircle,
+                                            contentDescription = "Google account",
+                                            tint = nexioColors.success,
+                                        )
+                                        Text(
+                                            text = entitlementState.accountEmail ?: "Signed in with Google",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        TextButton(
+                                            onClick = onSyncPro,
+                                            enabled = !entitlementState.syncBusy,
+                                            modifier = Modifier.testTag("settings_sync_pro_button"),
+                                        ) {
+                                            Text(if (entitlementState.syncBusy) "Syncing…" else "Sync")
+                                        }
+                                        TextButton(
+                                            onClick = onSignOut,
+                                            enabled = !entitlementState.authBusy,
+                                            modifier = Modifier.testTag("settings_google_signout_button"),
+                                        ) {
+                                            Text("Sign out")
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            OutlinedButton(
+                                onClick = onGoogleSignIn,
+                                enabled = !entitlementState.authBusy,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .defaultMinSize(minHeight = 48.dp)
+                                    .testTag("settings_google_signin_button"),
+                            ) {
+                                if (entitlementState.authBusy) {
+                                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                    Spacer(modifier = Modifier.size(8.dp))
+                                    Text("Signing in…")
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Rounded.AccountCircle,
+                                        contentDescription = "Sign in with Google",
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Spacer(modifier = Modifier.size(8.dp))
+                                    Text("Sign in with Google")
+                                }
+                            }
+                        }
+
                         if (!entitlementState.activatedCodePreview.isNullOrBlank()) {
                             Text(
                                 text = "Code: ${entitlementState.activatedCodePreview}",
@@ -620,9 +881,10 @@ fun SettingsApiScreen(
                             )
                         }
 
-                        if (!entitlementState.licenseError.isNullOrBlank()) {
+                        val activeErr = entitlementState.authError ?: entitlementState.licenseError
+                        if (!activeErr.isNullOrBlank()) {
                             Text(
-                                text = entitlementState.licenseError,
+                                text = activeErr,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.error,
                             )
@@ -655,62 +917,75 @@ fun SettingsApiScreen(
                             }
                         }
 
-                        if (entitlementState.isPro) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                OutlinedButton(
-                                    onClick = onOpenLicenseDialog,
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .defaultMinSize(minHeight = 48.dp)
-                                        .testTag("settings_change_license_code_button"),
-                                ) {
-                                    Text("Change Code")
-                                }
-                                OutlinedButton(
-                                    onClick = onClearLicense,
-                                    modifier = Modifier
-                                        .defaultMinSize(minHeight = 48.dp)
-                                        .testTag("settings_remove_license_button"),
-                                    border = BorderStroke(
-                                        1.dp,
-                                        MaterialTheme.colorScheme.error.copy(alpha = 0.5f),
-                                    ),
-                                ) {
-                                    Text(
-                                        text = "Remove",
-                                        color = MaterialTheme.colorScheme.error,
-                                    )
-                                }
-                            }
-                        } else {
-                            Button(
-                                onClick = onOpenLicenseDialog,
+                        Button(
+                            onClick = onOpenLicenseDialog,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .defaultMinSize(minHeight = 48.dp)
+                                .testTag("settings_enter_license_code_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Key,
+                                contentDescription = "Redeem code",
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(modifier = Modifier.size(8.dp))
+                            Text("Redeem code")
+                        }
+
+                        if (entitlementState.proSource == ProSource.OFFLINE_LICENSE) {
+                            OutlinedButton(
+                                onClick = onClearLicense,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .defaultMinSize(minHeight = 48.dp)
-                                    .testTag("settings_enter_license_code_button"),
+                                    .defaultMinSize(minHeight = 44.dp)
+                                    .testTag("settings_remove_license_button"),
+                                border = BorderStroke(
+                                    1.dp,
+                                    MaterialTheme.colorScheme.error.copy(alpha = 0.5f),
+                                ),
                             ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Lock,
-                                    contentDescription = "Enter license code",
-                                    modifier = Modifier.size(18.dp),
+                                Text(
+                                    text = "Clear Offline License",
+                                    color = MaterialTheme.colorScheme.error,
                                 )
-                                Spacer(modifier = Modifier.size(8.dp))
-                                Text("Enter code")
+                            }
+                        }
+
+                        // Debug builds only: Pro Preview switch (never compiled into release APKs)
+                        if (BuildConfig.DEBUG) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Pro Preview",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                    )
+                                    Text(
+                                        text = "Test Pro tools locally (debug builds only)",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Switch(
+                                    checked = entitlementState.debugProPreviewEnabled,
+                                    onCheckedChange = onToggleDebugProPreview,
+                                    modifier = Modifier.testTag("settings_debug_pro_preview_switch"),
+                                )
                             }
                         }
                     }
                 }
             }
 
-            // 6. Strict Rollout Order & On-Device Thermal Budget
+            // 6. On-Device Status Summary
             item {
                 val rollout = remember(connectionState) { NexioRolloutPlan.evaluate(connectionState) }
                 NexioSectionHeader(
-                    title = "Rollout & Budget",
+                    title = "Performance & Privacy",
                     subtitle = rollout.budget.label,
                 )
             }
@@ -725,11 +1000,11 @@ fun SettingsApiScreen(
                         RolloutPhase.entries.forEach { phase ->
                             val statusText = when (phase) {
                                 RolloutPhase.PHASE_1_API_AND_CHAT ->
-                                    if (rollout.phase1ApiAndChatReady) "ACTIVE · CONNECTED" else "PRIORITY 1 · SETUP KEY"
+                                    if (rollout.phase1ApiAndChatReady) "Connected" else "Needs Gemini key"
                                 RolloutPhase.PHASE_2_LIVE_CONVERSATION ->
-                                    if (rollout.phase2LiveConversationReady) "READY · RECONNECT GUARD ON" else "WAITING ON PHASE 1"
+                                    if (rollout.phase2LiveConversationReady) "Ready" else "Needs Gemini key"
                                 RolloutPhase.PHASE_3_OWNER_VOICE_AND_MODULES ->
-                                    "MODULAR SLOTS (OM VOICE → SCREEN → 3D)"
+                                    "Ready on-device"
                             }
                             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text(

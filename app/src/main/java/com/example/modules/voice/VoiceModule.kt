@@ -96,6 +96,8 @@ data class VoiceUiState(
     val partialTranscript: String = "",
     val lastTranscript: String = "",
     val lastReply: String = "",
+    val inputAmplitude: Float = 0f,
+    val outputAmplitude: Float = 0f,
     val audioFilter: AudioFilterState = AudioFilterState(),
     val statusNote: String = "Tap Start Live to speak",
     val moduleError: String? = null,
@@ -160,6 +162,11 @@ class VoiceModule(
 
     private var consecutiveBargeInFrames = 0
     private var lastTurnInputSentAtMs = 0L
+    private var lastInputAmpUpdateMs = 0L
+    private var lastOutputAmpUpdateMs = 0L
+
+    @Volatile
+    private var overlayServiceOwnsLive = false
 
     private val _state = MutableStateFlow(
         VoiceUiState(
@@ -179,7 +186,20 @@ class VoiceModule(
                 _state.update { it.copy(audioFilter = filterState) }
             }
         }
+        activeAudioDevice?.setOutputRmsListener { amp ->
+            val now = System.currentTimeMillis()
+            if (amp == 0f || now - lastOutputAmpUpdateMs >= 32L) {
+                lastOutputAmpUpdateMs = now
+                _state.update { it.copy(outputAmplitude = amp) }
+            }
+        }
     }
+
+    fun setOverlayServiceOwnsLive(owned: Boolean) {
+        overlayServiceOwnsLive = owned
+    }
+
+    fun isOverlayServiceOwningLive(): Boolean = overlayServiceOwnsLive
 
     private var ttsInitialized = false
     private var pendingSpeakClean: String? = null
@@ -427,6 +447,9 @@ class VoiceModule(
      * losing conversation turns or the Gemini API connection.
      */
     fun onAppBackgrounded() {
+        if (overlayServiceOwnsLive && _state.value.liveSessionActive) {
+            return
+        }
         liveConnectJob?.cancel()
         liveConnectJob = null
         liveEventsJob?.cancel()
@@ -468,6 +491,8 @@ class VoiceModule(
                 activeChatMessageIdSpeaking = null,
                 reconnectAttempt = 0,
                 partialTranscript = "",
+                inputAmplitude = 0f,
+                outputAmplitude = 0f,
                 statusNote = if (hadLiveOrActive) {
                     "Paused in background · Tap Start Live"
                 } else {
@@ -752,6 +777,7 @@ class VoiceModule(
                             it.copy(
                                 isSpeaking = false,
                                 isThinking = false,
+                                outputAmplitude = 0f,
                                 sessionPhase = LiveSessionPhase.LISTENING,
                                 statusNote = "Listening...",
                             )
@@ -765,6 +791,7 @@ class VoiceModule(
                             it.copy(
                                 isSpeaking = false,
                                 isThinking = false,
+                                outputAmplitude = 0f,
                                 moduleError = event.message,
                                 sessionPhase = LiveSessionPhase.ERROR,
                                 statusNote = event.message,
@@ -774,22 +801,75 @@ class VoiceModule(
 
                     is LiveServerEvent.Closed -> {
                         if (!event.wasClean && _state.value.liveSessionActive) {
-                            activeAudioDevice?.stopAll()
-                            characterModule.stopLipSyncAnimation()
-                            _state.update {
-                                it.copy(
-                                    liveSessionActive = false,
-                                    liveNativeAudioActive = false,
-                                    isListening = false,
-                                    isSpeaking = false,
-                                    sessionPhase = LiveSessionPhase.ERROR,
-                                    statusNote = event.reason,
-                                )
-                            }
+                            attemptLiveTransportReconnect(transport, event.reason)
                         }
                     }
                 }
             }
+        }
+    }
+
+    private fun attemptLiveTransportReconnect(
+        transport: LiveAudioTransport,
+        closeReason: String,
+    ) {
+        liveConnectJob?.cancel()
+        liveConnectJob = scope.launch {
+            activeAudioDevice?.flushOutputAudio()
+            characterModule.stopLipSyncAnimation()
+            _state.update {
+                it.copy(
+                    isSpeaking = false,
+                    outputAmplitude = 0f,
+                )
+            }
+            val maxAttempts = _state.value.maxReconnectAttempts
+            for (attempt in 1..maxAttempts) {
+                if (!_state.value.liveSessionActive) return@launch
+                _state.update {
+                    it.copy(
+                        sessionPhase = LiveSessionPhase.RECONNECTING,
+                        reconnectAttempt = attempt,
+                        statusNote = "Reconnecting Live ($attempt/$maxAttempts)…",
+                    )
+                }
+                delay(reconnectBaseDelayMs * (1L shl (attempt - 1)))
+                if (!_state.value.liveSessionActive) return@launch
+
+                val apiKey = connectionManager.currentApiKeyOrNull() ?: break
+                val effectiveMode = resolveEffectiveCompanionMode()
+                val systemInstruction = SafeContentGuard.buildLiveVoiceSystemInstruction(
+                    mode = effectiveMode,
+                    languageLabel = _state.value.selectedLanguage.label,
+                    userProfileContext = connectionManager.userProfileContextNote(),
+                )
+                val candidates = connectionManager.state.value.discoveredLiveModels +
+                    LiveAudioTransport.DEFAULT_NATIVE_AUDIO_MODELS
+
+                val reconnected = transport.connect(
+                    apiKey = apiKey,
+                    candidateModels = candidates,
+                    systemInstruction = systemInstruction,
+                    voiceName = LiveAudioTransport.DEFAULT_WARM_FEMALE_VOICE,
+                )
+                if (reconnected.isSuccess && _state.value.liveSessionActive) {
+                    observeLiveTransportEvents(transport)
+                    _state.update {
+                        it.copy(
+                            liveNativeAudioActive = true,
+                            liveModelId = reconnected.getOrDefault(it.liveModelId),
+                            sessionPhase = LiveSessionPhase.LISTENING,
+                            reconnectAttempt = 0,
+                            statusNote = "Reconnected · Listening",
+                        )
+                    }
+                    if (_state.value.hasMicPermission && !_state.value.isListening) {
+                        startLiveMicAndSystemAudioCapture()
+                    }
+                    return@launch
+                }
+            }
+            stopLiveSessionWithError(closeReason.ifBlank { "Live connection dropped. Tap Start Live to retry." })
         }
     }
 
@@ -833,6 +913,13 @@ class VoiceModule(
             useSystemAudioCapture = useSystemAudio,
             onPcmChunk = { pcmBytes, rmsEnergy ->
                 if (!_state.value.liveSessionActive || !_state.value.liveNativeAudioActive) return@startCapture
+
+                val nowMs = System.currentTimeMillis()
+                if (nowMs - lastInputAmpUpdateMs >= 32L) {
+                    lastInputAmpUpdateMs = nowMs
+                    val normalizedAmp = (rmsEnergy / 6_500f).coerceIn(0f, 1f)
+                    _state.update { it.copy(inputAmplitude = normalizedAmp) }
+                }
 
                 // Fast local barge-in: if user starts speaking clearly while NEXIO is talking, flush audio immediately
                 if (_state.value.isSpeaking) {
@@ -1019,6 +1106,8 @@ class VoiceModule(
                 activeChatMessageIdSpeaking = null,
                 reconnectAttempt = 0,
                 partialTranscript = "",
+                inputAmplitude = 0f,
+                outputAmplitude = 0f,
                 statusNote = "Live session stopped",
             )
         }

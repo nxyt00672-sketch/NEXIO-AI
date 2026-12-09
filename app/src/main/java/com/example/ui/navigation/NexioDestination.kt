@@ -34,7 +34,7 @@ enum class NexioDestination(
     ),
     ASSISTANT(
         route = NexioRoutes.ROUTE_VOICE_ASSISTANT,
-        label = "Voice & 3D",
+        label = "Voice",
         selectedIcon = Icons.Filled.AutoAwesome,
         unselectedIcon = Icons.Outlined.AutoAwesome,
         testTag = "nav_voice_assistant",

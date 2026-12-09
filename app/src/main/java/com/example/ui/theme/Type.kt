@@ -99,10 +99,10 @@ val Typography = Typography(
         letterSpacing = 0.4.sp,
     ),
     labelSmall = TextStyle(
-        fontFamily = JetBrainsMonoFontFamily,
-        fontWeight = FontWeight.Medium,
+        fontFamily = PlusJakartaSansFontFamily,
+        fontWeight = FontWeight.Normal,
         fontSize = 11.sp,
-        lineHeight = 14.sp,
-        letterSpacing = 0.4.sp,
+        lineHeight = 15.sp,
+        letterSpacing = 0.2.sp,
     ),
 )

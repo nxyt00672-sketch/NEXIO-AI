@@ -2998,6 +2998,110 @@ class NexioFoundationTest {
         assertTrue(healthy.liveAudioModels.contains("gemini-2.5-flash-native-audio-preview-09-2025"))
         assertTrue(healthy.availableModels.contains("gemini-3.8-flash"))
     }
+
+    @Test
+    fun `server time pro respects 30-day expiry, 3-day offline grace, clock rewind guard, and debug preview flag`() {
+        val prefsCtx = TestPrefsContext()
+        var wallMs = 1_750_000_000_000L
+        var elapsedMs = 10_000L
+        val serverStartMs = 1_750_000_000_000L
+        val thirtyDaysMs = 30L * 86_400_000L
+        val serverExpiryMs = serverStartMs + thirtyDaysMs
+
+        // Release-mode manager ignores debug preview completely
+        val releaseManager = EntitlementManager(
+            context = prefsCtx,
+            clockMillis = { wallMs },
+            elapsedRealtimeMillis = { elapsedMs },
+            isDebugBuild = false,
+        )
+        releaseManager.setDebugProPreview(true)
+        assertFalse(releaseManager.state.value.isPro)
+        assertFalse(releaseManager.state.value.debugProPreviewEnabled)
+
+        // Apply 30-day server entitlement on up to 2 devices
+        releaseManager.applyServerEntitlement(
+            uid = "uid-nexio-1",
+            email = "user@example.com",
+            serverNowMillis = serverStartMs,
+            expiresAtMillis = serverExpiryMs,
+            deviceIds = listOf("dev-1"),
+            lastCode = "NEXIO30DAY",
+        )
+        assertTrue(releaseManager.state.value.isPro)
+        assertEquals(30, releaseManager.state.value.remainingDays)
+        assertEquals(com.example.core.entitlement.ProSource.FIREBASE, releaseManager.state.value.proSource)
+        assertFalse(releaseManager.state.value.proEndedNeedsRenew)
+
+        // Advance 1 day offline within 3-day grace -> stays Pro (OFFLINE_GRACE, 29 days left)
+        val oneDayMs = 86_400_000L
+        wallMs += oneDayMs
+        elapsedMs += oneDayMs
+        releaseManager.refreshEntitlement()
+        assertTrue(releaseManager.state.value.isPro)
+        assertEquals(29, releaseManager.state.value.remainingDays)
+        assertEquals(com.example.core.entitlement.ProSource.OFFLINE_GRACE, releaseManager.state.value.proSource)
+
+        // Rewinding phone clock backwards by 10 days -> rejected safely (cannot extend Pro)
+        wallMs -= 10L * oneDayMs
+        releaseManager.refreshEntitlement()
+        assertFalse(releaseManager.state.value.isPro)
+        assertEquals(EntitlementTier.FREE, releaseManager.state.value.tier)
+
+        // Restore valid monotonic clock & advance past 3-day offline grace -> drops to FREE until server sync
+        wallMs += 10L * oneDayMs + 3L * oneDayMs
+        elapsedMs += 3L * oneDayMs
+        releaseManager.refreshEntitlement()
+        assertFalse(releaseManager.state.value.isPro)
+        assertEquals(EntitlementTier.FREE, releaseManager.state.value.tier)
+
+        // Past 30-day expiry -> auto-drops to FREE and sets proEndedNeedsRenew = true
+        releaseManager.applyServerEntitlement(
+            uid = "uid-nexio-1",
+            email = "user@example.com",
+            serverNowMillis = serverExpiryMs + 1_000L,
+            expiresAtMillis = serverExpiryMs,
+            deviceIds = listOf("dev-1"),
+            lastCode = "NEXIO30DAY",
+        )
+        assertFalse(releaseManager.state.value.isPro)
+        assertEquals(EntitlementTier.FREE, releaseManager.state.value.tier)
+        assertTrue(releaseManager.state.value.proEndedNeedsRenew)
+
+        // Debug-mode manager toggles Pro Preview cleanly when enabled
+        val debugManager = EntitlementManager(
+            context = prefsCtx,
+            clockMillis = { wallMs },
+            elapsedRealtimeMillis = { elapsedMs },
+            isDebugBuild = true,
+        )
+        debugManager.setDebugProPreview(true)
+        assertTrue(debugManager.state.value.isPro)
+        assertTrue(debugManager.state.value.debugProPreviewEnabled)
+        debugManager.setDebugProPreview(false)
+        assertFalse(debugManager.state.value.isPro)
+    }
+
+    @Test
+    fun `theme controller persists 6 accent presets and orb controller clamps size`() {
+        val prefsCtx = TestPrefsContext()
+        val themeController = com.example.ui.theme.ThemeController(prefsCtx)
+        assertEquals(6, com.example.ui.theme.AccentPreset.entries.size)
+
+        themeController.setAccentPreset(com.example.ui.theme.AccentPreset.ROSE)
+        assertEquals(com.example.ui.theme.AccentPreset.ROSE, themeController.state.value.accent)
+
+        val reloadedTheme = com.example.ui.theme.ThemeController(prefsCtx)
+        assertEquals(com.example.ui.theme.AccentPreset.ROSE, reloadedTheme.state.value.accent)
+
+        val orbController = com.example.modules.voice.OrbController(prefsCtx)
+        orbController.setOrbSizeDp(200f)
+        assertEquals(com.example.modules.voice.OrbUiState.MAX_ORB_SIZE_DP, orbController.state.value.orbSizeDp)
+        orbController.setOrbSizeDp(12f)
+        assertEquals(com.example.modules.voice.OrbUiState.MIN_ORB_SIZE_DP, orbController.state.value.orbSizeDp)
+        orbController.setOrbEnabled(true)
+        assertTrue(com.example.modules.voice.OrbController(prefsCtx).state.value.orbEnabled)
+    }
 }
 
 private object TestEd25519Signer {

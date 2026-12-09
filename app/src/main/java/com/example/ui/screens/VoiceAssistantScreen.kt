@@ -1,11 +1,9 @@
 package com.example.ui.screens
 
 import android.Manifest
-import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
-import android.net.Uri
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -33,7 +31,6 @@ import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Favorite
-import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Hearing
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Mic
@@ -53,9 +50,6 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -74,6 +68,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -84,24 +79,21 @@ import com.example.core.ai.ConnectionUiState
 import com.example.core.entitlement.EntitlementState
 import com.example.core.entitlement.FeatureGate
 import com.example.core.ui.ModuleErrorBoundary
-import com.example.modules.character.CharacterExpression
-import com.example.modules.character.CharacterGesture
-import com.example.modules.character.CharacterState
-import com.example.modules.character.CharacterViewport
-import com.example.modules.character.CharacterViewportMode
 import com.example.modules.ownervoice.OwnerEnrollmentStatus
 import com.example.modules.ownervoice.OwnerGateDecision
 import com.example.modules.ownervoice.OwnerVoiceState
 import com.example.modules.voice.LiveSessionPhase
 import com.example.modules.voice.NoiseFilterMode
+import com.example.modules.voice.OrbUiState
 import com.example.modules.voice.VoiceLanguage
 import com.example.modules.voice.VoiceUiState
 import com.example.ui.components.ConnectionStatusPill
 import com.example.ui.components.EntitlementBadge
 import com.example.ui.components.LockedFeatureChip
 import com.example.ui.components.NexioGlassCard
-import com.example.ui.components.NexioSectionHeader
 import com.example.ui.components.OfflineRetryBanner
+import com.example.ui.components.OrbView
+import com.example.ui.components.ProEndedRenewCard
 import com.example.ui.theme.LocalNexioColors
 import kotlin.math.abs
 
@@ -112,7 +104,7 @@ fun VoiceAssistantScreen(
     entitlementState: EntitlementState,
     voiceState: VoiceUiState,
     ownerVoiceState: OwnerVoiceState,
-    characterState: CharacterState,
+    orbState: OrbUiState = OrbUiState(),
     onUpdateMicPermission: (Boolean) -> Unit,
     onStartLiveSession: () -> Unit,
     onStopLiveSession: () -> Unit,
@@ -133,15 +125,7 @@ fun VoiceAssistantScreen(
     onVerifyOmVoice: () -> Unit,
     onResetOmVoice: () -> Unit,
     onClearOmError: () -> Unit,
-    onSelectExpression: (CharacterExpression) -> Unit,
-    onTriggerGesture: (CharacterGesture) -> Unit,
-    onSelectViewportMode: (CharacterViewportMode) -> Unit,
-    onPulseLipSync: () -> Unit,
-    onLoadBundledGlb: () -> Unit,
-    onLoadLocalGlb: (Uri) -> Unit,
-    onClearGlb: () -> Unit,
-    onSetThermalSaver: (Boolean) -> Unit,
-    onClearCharacterError: () -> Unit,
+    onToggleOrb: (Boolean) -> Unit = {},
     onRetryConnection: () -> Unit,
     onOpenSettingsApi: () -> Unit,
     onSetAudioFilterEnabled: (Boolean) -> Unit = {},
@@ -188,14 +172,6 @@ fun VoiceAssistantScreen(
         onUpdateMicPermission(granted)
         if (granted) {
             onVerifyOmVoice()
-        }
-    }
-
-    val glbPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument(),
-    ) { uri ->
-        if (uri != null) {
-            onLoadLocalGlb(uri)
         }
     }
 
@@ -275,72 +251,88 @@ fun VoiceAssistantScreen(
                 }
             }
 
-            // 1. CharacterModule 3D Viewport Slot
+            if (entitlementState.proEndedNeedsRenew && !entitlementState.isPro) {
+                item {
+                    ProEndedRenewCard(onRenewClick = onOpenLicenseDialog)
+                }
+            }
+
+            // 1. Live Voice Orb Stage & Floating Orb Toggle
             item {
-                ModuleErrorBoundary(
-                    moduleName = "CharacterModule",
-                    errorMessage = characterState.moduleError,
-                    onRecover = onClearCharacterError,
+                NexioGlassCard(
+                    accentBorder = when (voiceState.sessionPhase) {
+                        LiveSessionPhase.LISTENING, LiveSessionPhase.SPEAKING -> nexioColors.cyanGlow.copy(alpha = 0.55f)
+                        LiveSessionPhase.THINKING -> nexioColors.violetGlow.copy(alpha = 0.55f)
+                        else -> null
+                    },
                 ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        CharacterViewport(
-                            state = characterState,
-                            onExpandToStage = { onSelectViewportMode(CharacterViewportMode.EXPANDED_STAGE) },
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 18.dp, vertical = 16.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        OrbView(
+                            phase = voiceState.sessionPhase,
+                            inputAmplitude = voiceState.inputAmplitude,
+                            outputAmplitude = voiceState.outputAmplitude,
+                            size = 128.dp,
+                            modifier = Modifier.testTag("voice_orb_stage"),
                         )
 
-                        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                            val modes = CharacterViewportMode.entries
-                            modes.forEachIndexed { idx, mode ->
-                                SegmentedButton(
-                                    selected = characterState.viewportMode == mode,
-                                    onClick = { onSelectViewportMode(mode) },
-                                    shape = SegmentedButtonDefaults.itemShape(
-                                        index = idx,
-                                        count = modes.size,
-                                    ),
-                                    modifier = Modifier.testTag("viewport_mode_${mode.name.lowercase()}"),
-                                ) {
-                                    Text(mode.label, style = MaterialTheme.typography.labelMedium)
-                                }
-                            }
-                        }
+                        Text(
+                            text = when (voiceState.sessionPhase) {
+                                LiveSessionPhase.CONNECTING -> "Connecting…"
+                                LiveSessionPhase.LISTENING -> "Listening…"
+                                LiveSessionPhase.THINKING -> "Thinking…"
+                                LiveSessionPhase.SPEAKING -> "Speaking…"
+                                LiveSessionPhase.RECONNECTING -> "Reconnecting…"
+                                LiveSessionPhase.ERROR -> "Voice paused"
+                                LiveSessionPhase.IDLE -> "NEXIO Orb"
+                            },
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Text(
+                            text = "Warm natural voice · Interrupt anytime · ~30 fps battery safe",
+                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.5.sp),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
 
-                        FlowRow(
+                        Surface(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.48f),
+                            border = BorderStroke(1.dp, nexioColors.glassBorder.copy(alpha = 0.55f)),
                         ) {
-                            FilledTonalButton(
-                                onClick = onLoadBundledGlb,
-                                enabled = !characterState.isLoadingAsset,
+                            Row(
                                 modifier = Modifier
-                                    .defaultMinSize(minHeight = 48.dp)
-                                    .testTag("character_load_bundled_glb_button"),
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Text(if (characterState.isLoadingAsset) "Loading…" else "Load Bundled .glb")
-                            }
-                            OutlinedButton(
-                                onClick = {
-                                    glbPickerLauncher.launch(
-                                        arrayOf("model/gltf-binary", "application/octet-stream", "*/*"),
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Floating Orb",
+                                        style = MaterialTheme.typography.labelLarge,
                                     )
-                                },
-                                enabled = !characterState.isLoadingAsset,
-                                modifier = Modifier
-                                    .defaultMinSize(minHeight = 48.dp)
-                                    .testTag("character_pick_local_glb_button"),
-                            ) {
-                                Text("Pick Local .glb")
-                            }
-                            if (characterState.assetSlot.isAssetLoaded) {
-                                TextButton(
-                                    onClick = onClearGlb,
-                                    modifier = Modifier
-                                        .defaultMinSize(minHeight = 48.dp)
-                                        .testTag("character_clear_glb_button"),
-                                ) {
-                                    Text("Use Fallback")
+                                    Text(
+                                        text = orbState.statusNote ?: if (orbState.orbEnabled) {
+                                            "Active on screen · Tap orb to talk"
+                                        } else {
+                                            "Show NEXIO Orb over other apps"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
                                 }
+                                Switch(
+                                    checked = orbState.orbEnabled,
+                                    onCheckedChange = onToggleOrb,
+                                    modifier = Modifier.testTag("voice_floating_orb_switch"),
+                                )
                             }
                         }
                     }
@@ -1104,85 +1096,6 @@ fun VoiceAssistantScreen(
                 }
             }
 
-            // 5. 3D Avatar Expression, Gesture & Lip-Sync Hooks
-            item {
-                NexioSectionHeader(
-                    title = "Character Controls",
-                    subtitle = "Expressions, gestures & lip-sync",
-                )
-            }
-
-            item {
-                NexioGlassCard {
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            CharacterExpression.entries.forEach { exp ->
-                                FilterChip(
-                                    selected = characterState.expression == exp,
-                                    onClick = { onSelectExpression(exp) },
-                                    label = { Text(exp.label) },
-                                    modifier = Modifier.testTag("avatar_exp_${exp.name.lowercase()}"),
-                                )
-                            }
-                        }
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            CharacterGesture.entries.forEach { gesture ->
-                                FilterChip(
-                                    selected = characterState.gesture == gesture,
-                                    onClick = { onTriggerGesture(gesture) },
-                                    label = { Text(gesture.label) },
-                                    modifier = Modifier.testTag("avatar_gesture_${gesture.name.lowercase()}"),
-                                )
-                            }
-                        }
-                        OutlinedButton(
-                            onClick = onPulseLipSync,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("avatar_test_lipsync_button"),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.GraphicEq,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Spacer(modifier = Modifier.size(8.dp))
-                            Text("Test Lip-Sync")
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "Thermal Saver Render Mode",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                )
-                                Text(
-                                    text = "Caps motion & triangle budget to avoid heating",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                            Switch(
-                                checked = characterState.thermalSaverEnabled,
-                                onCheckedChange = onSetThermalSaver,
-                                modifier = Modifier.testTag("character_thermal_saver_switch"),
-                            )
-                        }
-                    }
-                }
-            }
         }
     }
 }

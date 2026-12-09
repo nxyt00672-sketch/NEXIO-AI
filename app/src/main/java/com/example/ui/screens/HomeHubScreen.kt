@@ -90,6 +90,7 @@ import com.example.ui.components.LockedFeatureChip
 import com.example.ui.components.NexioGlassCard
 import com.example.ui.components.NexioLogoEmblem
 import com.example.ui.components.OfflineRetryBanner
+import com.example.ui.components.ProEndedRenewCard
 import com.example.ui.components.SyncModuleChipsRow
 import com.example.ui.navigation.NexioRoutes
 import com.example.ui.theme.LocalNexioColors
@@ -201,15 +202,19 @@ fun HomeHubScreen(
                 onOpenSettings = { onNavigate(NexioRoutes.ROUTE_SETTINGS_API) },
             )
 
+            if (entitlementState.proEndedNeedsRenew && !entitlementState.isPro) {
+                ProEndedRenewCard(onRenewClick = onOpenLicenseDialog)
+            }
+
             LazyRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 item {
                     QuickActionShortcut(
-                        label = "Voice & 3D",
+                        label = "Voice",
                         icon = Icons.Rounded.AutoAwesome,
-                        testTag = "shortcut_voice_3d",
+                        testTag = "shortcut_voice",
                         onClick = { onNavigate(NexioRoutes.ROUTE_VOICE_ASSISTANT) },
                     )
                 }
@@ -676,7 +681,7 @@ private fun ChatBubble(
                         text = when (message.role) {
                             ChatRole.USER -> "You"
                             ChatRole.ASSISTANT -> "NEXIO"
-                            ChatRole.ERROR -> "Connection Alert"
+                            ChatRole.ERROR -> "Notice"
                         },
                         style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                         color = if (isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,

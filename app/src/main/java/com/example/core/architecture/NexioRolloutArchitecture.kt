@@ -10,18 +10,18 @@ enum class RolloutPhase(
 ) {
     PHASE_1_API_AND_CHAT(
         order = 1,
-        title = "Phase 1 · API Key & Chat Stability",
-        summary = "Reliable user Gemini API key storage, testing, and rock-solid Hindi/English/Hinglish chat with safe error & quota recovery.",
+        title = "Chat & Gemini Key",
+        summary = "Your personal Gemini API key stays encrypted on-device for Hindi, English, and Hinglish chat.",
     ),
     PHASE_2_LIVE_CONVERSATION(
         order = 2,
-        title = "Phase 2 · Live Conversation",
-        summary = "Activated after Phase 1 stability is verified; uses connection recovery & reconnect guards so live voice sessions stay resilient.",
+        title = "Live Voice & Orb",
+        summary = "Low-latency native audio with automatic reconnect and floating Orb support.",
     ),
     PHASE_3_OWNER_VOICE_AND_MODULES(
         order = 3,
-        title = "Phase 3 · Owner Voice (\"Om\") & Modules",
-        summary = "On-device owner voice recognition (\"Om\"), followed sequentially by Screen Understanding, 3D Character, and Multi-Step Tasks.",
+        title = "Local Privacy Modules",
+        summary = "On-device owner voice filter, screen assistant, and automated routines.",
     ),
 }
 

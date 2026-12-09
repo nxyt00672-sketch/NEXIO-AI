@@ -32,6 +32,7 @@ interface LiveAudioDevice {
     fun enqueueOutputAudio(pcmBytes: ByteArray, sampleRateHz: Int)
     fun flushOutputAudio()
     fun stopAll()
+    fun setOutputRmsListener(listener: ((Float) -> Unit)?) {}
 }
 
 /**
@@ -60,8 +61,15 @@ class AndroidLiveAudioDevice(
     @Volatile
     private var currentOutputRateHz: Int = OUTPUT_SAMPLE_RATE_HZ
 
+    @Volatile
+    private var outputRmsListener: ((Float) -> Unit)? = null
+
     private data class OutputChunk(val bytes: ByteArray, val rateHz: Int)
     private val outputQueue = Channel<OutputChunk>(capacity = 256)
+
+    override fun setOutputRmsListener(listener: ((Float) -> Unit)?) {
+        outputRmsListener = listener
+    }
 
     @SuppressLint("MissingPermission")
     override fun startCapture(
@@ -192,6 +200,7 @@ class AndroidLiveAudioDevice(
                 if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
                     runCatching { track.play() }
                 }
+                outputRmsListener?.invoke(computePcm16RmsNormalized(chunk.bytes))
                 runCatching {
                     track.write(chunk.bytes, 0, chunk.bytes.size, AudioTrack.WRITE_BLOCKING)
                 }
@@ -256,6 +265,7 @@ class AndroidLiveAudioDevice(
         while (outputQueue.tryReceive().isSuccess) {
             // drain queued output PCM immediately for instant barge-in
         }
+        outputRmsListener?.invoke(0f)
         val track = audioTrack ?: return
         runCatching {
             if (track.state == AudioTrack.STATE_INITIALIZED) {
@@ -269,6 +279,7 @@ class AndroidLiveAudioDevice(
     override fun stopAll() {
         stopCaptureInternal()
         while (outputQueue.tryReceive().isSuccess) { }
+        outputRmsListener?.invoke(0f)
         playbackJob?.cancel()
         playbackJob = null
         val track = audioTrack
@@ -278,6 +289,22 @@ class AndroidLiveAudioDevice(
             track?.flush()
             track?.release()
         }
+    }
+
+    private fun computePcm16RmsNormalized(bytes: ByteArray): Float {
+        if (bytes.size < 2) return 0f
+        var sumSq = 0.0
+        val sampleCount = bytes.size / 2
+        var i = 0
+        while (i + 1 < bytes.size) {
+            val lo = bytes[i].toInt() and 0xFF
+            val hi = bytes[i + 1].toInt()
+            val sample = (hi shl 8) or lo
+            sumSq += (sample * sample).toDouble()
+            i += 2
+        }
+        val rms = sqrt(sumSq / sampleCount.coerceAtLeast(1)).toFloat()
+        return (rms / 6_500f).coerceIn(0f, 1f)
     }
 
     private fun stopCaptureInternal() {

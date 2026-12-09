@@ -1,9 +1,13 @@
 package com.example
 
+import android.Manifest
+import android.app.Activity
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -28,6 +32,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -48,23 +53,21 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.core.ai.ConnectionUiState
 import com.example.core.entitlement.EntitlementState
-import com.example.core.entitlement.LicenseValidationResult
+import com.example.core.permissions.NexioPermissionHelper
 import com.example.core.profile.UserProfileState
 import com.example.modules.automation.AutomationPresetsUiState
 import com.example.modules.automation.AutomationRulesUiState
 import com.example.modules.automation.AutomationUiState
 import com.example.modules.automation.YouTubeAutomationUiState
-import com.example.modules.character.CharacterState
-import com.example.modules.character.CharacterViewportMode
-import com.example.modules.character.FloatingCharacterOverlay
 import com.example.modules.chat.ChatUiState
 import com.example.modules.ownervoice.OwnerVoiceState
 import com.example.modules.taskagent.TaskAgentUiState
+import com.example.modules.voice.OrbUiState
 import com.example.modules.voice.VoiceUiState
 import com.example.ui.MainViewModel
 import com.example.ui.components.AnimatedBrandIntro
-import com.example.ui.components.EnterLicenseCodeDialog
 import com.example.ui.components.NexioLogoEmblem
+import com.example.ui.components.ProActivationDialog
 import com.example.ui.navigation.NexioDestination
 import com.example.ui.navigation.NexioRoutes
 import com.example.ui.screens.AutomationsTasksScreen
@@ -72,6 +75,7 @@ import com.example.ui.screens.HomeHubScreen
 import com.example.ui.screens.OnboardingScreen
 import com.example.ui.screens.SettingsApiScreen
 import com.example.ui.screens.VoiceAssistantScreen
+import com.example.ui.theme.AccentPreset
 import com.example.ui.theme.NexioTheme
 import com.example.ui.theme.ThemeMode
 
@@ -84,6 +88,9 @@ class MainActivity : ComponentActivity() {
             userProfileStore = app.userProfileStore,
             connectionManager = app.connectionManager,
             entitlementManager = app.entitlementManager,
+            googleAuthManager = app.googleAuthManager,
+            firestoreEntitlementRepository = app.firestoreEntitlementRepository,
+            orbController = app.orbController,
             chatModule = app.chatModule,
             voiceModule = app.voiceModule,
             ownerVoiceModule = app.ownerVoiceModule,
@@ -104,10 +111,10 @@ class MainActivity : ComponentActivity() {
             val userProfileState by viewModel.userProfileState.collectAsStateWithLifecycle()
             val connectionState by viewModel.connectionState.collectAsStateWithLifecycle()
             val entitlementState by viewModel.entitlementState.collectAsStateWithLifecycle()
+            val orbState by viewModel.orbState.collectAsStateWithLifecycle()
             val chatState by viewModel.chatState.collectAsStateWithLifecycle()
             val voiceState by viewModel.voiceState.collectAsStateWithLifecycle()
             val ownerVoiceState by viewModel.ownerVoiceState.collectAsStateWithLifecycle()
-            val characterState by viewModel.characterState.collectAsStateWithLifecycle()
             val automationState by viewModel.automationState.collectAsStateWithLifecycle()
             val youTubeAutomationState by viewModel.youTubeAutomationState.collectAsStateWithLifecycle()
             val automationRulesState by viewModel.automationRulesState.collectAsStateWithLifecycle()
@@ -117,6 +124,7 @@ class MainActivity : ComponentActivity() {
 
             NexioTheme(
                 themeMode = themeState.mode,
+                accentPreset = themeState.accent,
                 forceDarkSystemBars = showBrandIntro,
             ) {
                 Box(modifier = Modifier.fillMaxSize()) {
@@ -146,13 +154,14 @@ class MainActivity : ComponentActivity() {
                         NexioNavigationShell(
                             viewModel = viewModel,
                             themeMode = themeState.mode,
+                            accentPreset = themeState.accent,
                             userProfileState = userProfileState,
                             connectionState = connectionState,
                             entitlementState = entitlementState,
+                            orbState = orbState,
                             chatState = chatState,
                             voiceState = voiceState,
                             ownerVoiceState = ownerVoiceState,
-                            characterState = characterState,
                             automationState = automationState,
                             youTubeAutomationState = youTubeAutomationState,
                             automationRulesState = automationRulesState,
@@ -187,13 +196,14 @@ class MainActivity : ComponentActivity() {
 private fun NexioNavigationShell(
     viewModel: MainViewModel,
     themeMode: ThemeMode,
+    accentPreset: AccentPreset,
     userProfileState: UserProfileState,
     connectionState: ConnectionUiState,
     entitlementState: EntitlementState,
+    orbState: OrbUiState,
     chatState: ChatUiState,
     voiceState: VoiceUiState,
     ownerVoiceState: OwnerVoiceState,
-    characterState: CharacterState,
     automationState: AutomationUiState,
     youTubeAutomationState: YouTubeAutomationUiState,
     automationRulesState: AutomationRulesUiState,
@@ -204,6 +214,50 @@ private fun NexioNavigationShell(
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route ?: NexioRoutes.ROUTE_HOME_HUB
     var showLicenseDialog by rememberSaveable { mutableStateOf(false) }
+
+    val context = LocalContext.current
+    val activity = context as? Activity
+    var pendingOrbAfterMic by rememberSaveable { mutableStateOf(false) }
+    val orbMicPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        viewModel.voiceModule.updateMicPermission(granted)
+        if (granted && pendingOrbAfterMic) {
+            pendingOrbAfterMic = false
+            if (viewModel.setOrbEnabled(context, true) == MainViewModel.OrbToggleOutcome.NEEDS_OVERLAY_PERMISSION) {
+                NexioPermissionHelper.launchSettingsIntent(
+                    context = context,
+                    primaryIntent = NexioPermissionHelper.buildOverlaySettingsIntent(context),
+                    fallbackIntent = NexioPermissionHelper.buildAppDetailsSettingsIntent(context),
+                )
+            }
+        } else {
+            pendingOrbAfterMic = false
+        }
+    }
+
+    fun handleToggleOrb(enable: Boolean) {
+        when (viewModel.setOrbEnabled(context, enable)) {
+            MainViewModel.OrbToggleOutcome.NEEDS_OVERLAY_PERMISSION -> {
+                NexioPermissionHelper.launchSettingsIntent(
+                    context = context,
+                    primaryIntent = NexioPermissionHelper.buildOverlaySettingsIntent(context),
+                    fallbackIntent = NexioPermissionHelper.buildAppDetailsSettingsIntent(context),
+                )
+            }
+            MainViewModel.OrbToggleOutcome.NEEDS_MIC_PERMISSION -> {
+                pendingOrbAfterMic = true
+                orbMicPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
+            else -> Unit
+        }
+    }
+
+    LaunchedEffect(activity) {
+        if (activity != null) {
+            viewModel.attemptAutoSignInIfNeeded(activity)
+        }
+    }
 
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
@@ -217,16 +271,19 @@ private fun NexioNavigationShell(
     }
 
     if (showLicenseDialog) {
-        EnterLicenseCodeDialog(
-            currentError = entitlementState.licenseError,
+        ProActivationDialog(
+            entitlementState = entitlementState,
+            onGoogleSignIn = { if (activity != null) viewModel.signInWithGoogle(activity) },
+            onSignOut = { viewModel.signOut() },
+            onSyncStatus = { viewModel.syncEntitlementWithServer(userTriggered = true) },
+            onSubmitCode = { code ->
+                viewModel.redeemProCode(code) {
+                    showLicenseDialog = false
+                }
+            },
             onDismiss = {
                 viewModel.clearLicenseError()
                 showLicenseDialog = false
-            },
-            onSubmitCode = { code ->
-                if (viewModel.activateLicenseCode(code) is LicenseValidationResult.Valid) {
-                    showLicenseDialog = false
-                }
             },
         )
     }
@@ -353,13 +410,12 @@ private fun NexioNavigationShell(
                             )
                         }
                         composable(NexioRoutes.ROUTE_VOICE_ASSISTANT) {
-                            val appContext = LocalContext.current.applicationContext
                             VoiceAssistantScreen(
                                 connectionState = connectionState,
                                 entitlementState = entitlementState,
                                 voiceState = voiceState,
                                 ownerVoiceState = ownerVoiceState,
-                                characterState = characterState,
+                                orbState = orbState,
                                 onUpdateMicPermission = { viewModel.voiceModule.updateMicPermission(it) },
                                 onStartLiveSession = { viewModel.voiceModule.startLiveSession() },
                                 onStopLiveSession = { viewModel.voiceModule.stopLiveSession() },
@@ -380,15 +436,7 @@ private fun NexioNavigationShell(
                                 onVerifyOmVoice = { viewModel.ownerVoiceModule.runQuickMicVerification(voiceState.hasMicPermission) },
                                 onResetOmVoice = { viewModel.ownerVoiceModule.resetVerification() },
                                 onClearOmError = { viewModel.ownerVoiceModule.clearModuleError() },
-                                onSelectExpression = { viewModel.characterModule.setExpression(it) },
-                                onTriggerGesture = { viewModel.characterModule.triggerGesture(it) },
-                                onSelectViewportMode = { viewModel.characterModule.setViewportMode(it) },
-                                onPulseLipSync = { viewModel.characterModule.pulseSampleLipSync() },
-                                onLoadBundledGlb = { viewModel.characterModule.loadBundledGlb(appContext) },
-                                onLoadLocalGlb = { uri -> viewModel.characterModule.loadLocalGlb(appContext, uri) },
-                                onClearGlb = { viewModel.characterModule.clearGlbAsset() },
-                                onSetThermalSaver = { viewModel.characterModule.setThermalSaverEnabled(it) },
-                                onClearCharacterError = { viewModel.characterModule.clearModuleError() },
+                                onToggleOrb = ::handleToggleOrb,
                                 onRetryConnection = { viewModel.testConnection() },
                                 onOpenSettingsApi = { navigateTo(NexioRoutes.ROUTE_SETTINGS_API) },
                                 onSetAudioFilterEnabled = { viewModel.voiceModule.setAudioFilterEnabled(it) },
@@ -538,12 +586,21 @@ private fun NexioNavigationShell(
                                 connectionState = connectionState,
                                 entitlementState = entitlementState,
                                 themeMode = themeMode,
+                                accentPreset = accentPreset,
+                                orbState = orbState,
                                 userProfileState = userProfileState,
                                 onSaveAndTestKey = { viewModel.saveAndTestApiKey(it) },
                                 onTestConnection = { viewModel.testConnection() },
                                 onClearKey = { viewModel.clearApiKey() },
                                 onSelectModel = { viewModel.selectModel(it) },
                                 onSelectThemeMode = { viewModel.setThemeMode(it) },
+                                onSelectAccentPreset = { viewModel.setAccentPreset(it) },
+                                onToggleOrb = ::handleToggleOrb,
+                                onChangeOrbSize = { viewModel.setOrbSizeDp(it) },
+                                onGoogleSignIn = { if (activity != null) viewModel.signInWithGoogle(activity) },
+                                onSignOut = { viewModel.signOut() },
+                                onSyncPro = { viewModel.syncEntitlementWithServer(userTriggered = true) },
+                                onToggleDebugProPreview = { viewModel.setDebugProPreview(it) },
                                 onReplayIntro = { viewModel.replayBrandIntro() },
                                 onOpenLicenseDialog = { showLicenseDialog = true },
                                 onClearLicense = { viewModel.clearLicense() },
@@ -561,26 +618,6 @@ private fun NexioNavigationShell(
                             )
                         }
                     }
-                }
-
-                // Floating / Side-Docked Mini Avatar Overlay when minimized
-                if (characterState.isMiniOverlayVisible && currentRoute != NexioRoutes.ROUTE_VOICE_ASSISTANT) {
-                    val alignment = if (characterState.viewportMode == CharacterViewportMode.SIDE_DOCKED) {
-                        Alignment.CenterEnd
-                    } else {
-                        Alignment.TopEnd
-                    }
-                    FloatingCharacterOverlay(
-                        state = characterState,
-                        onExpand = {
-                            viewModel.characterModule.dismissMiniOverlay()
-                            navigateTo(NexioRoutes.ROUTE_VOICE_ASSISTANT)
-                        },
-                        onDismiss = { viewModel.characterModule.dismissMiniOverlay() },
-                        modifier = Modifier
-                            .align(alignment)
-                            .padding(12.dp),
-                    )
                 }
             }
         }

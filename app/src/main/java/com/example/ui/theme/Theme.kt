@@ -3,6 +3,7 @@ package com.example.ui.theme
 import android.app.Activity
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.darkColorScheme
@@ -48,47 +49,19 @@ val LocalNexioColors = staticCompositionLocalOf {
     )
 }
 
-private val DarkExtendedColors = NexioExtendedColors(
-    cyanGlow = NexioCyanBright,
-    cobaltGlow = NexioCobaltBright,
-    violetGlow = NexioVioletBright,
-    success = StatusSuccessDark,
-    warning = StatusWarningDark,
-    glassSurface = Color(0xCC0D1833),
-    glassBorder = Color(0xFF283F73),
-    gradientStart = Color(0xFF040916),
-    gradientEnd = Color(0xFF0D1B3E),
-    splashBackground = Color(0xFF020A2B),
-    isDark = true,
-)
-
-private val LightExtendedColors = NexioExtendedColors(
-    cyanGlow = NexioCyanOcean,
-    cobaltGlow = NexioCobaltDeep,
-    violetGlow = NexioVioletRoyal,
-    success = StatusSuccessLight,
-    warning = StatusWarningLight,
-    glassSurface = Color(0xE6FFFFFF),
-    glassBorder = Color(0xFFCBD8F0),
-    gradientStart = Color(0xFFF2F6FD),
-    gradientEnd = Color(0xFFE3ECFB),
-    splashBackground = Color(0xFF020A2B),
-    isDark = false,
-)
-
-private val DarkColorScheme = darkColorScheme(
-    primary = NexioCyanBright,
-    onPrimary = Color(0xFF03192B),
-    primaryContainer = Color(0xFF0E345A),
-    onPrimaryContainer = Color(0xFFC2EEFF),
-    secondary = NexioCobaltBright,
+private fun buildDarkColorScheme(accent: AccentPreset): ColorScheme = darkColorScheme(
+    primary = accent.darkPrimary,
+    onPrimary = Color(0xFF041624),
+    primaryContainer = accent.darkPrimary.copy(alpha = 0.22f),
+    onPrimaryContainer = Color(0xFFF0F7FF),
+    secondary = accent.darkSecondary,
     onSecondary = Color(0xFF061B3A),
-    secondaryContainer = Color(0xFF172C57),
-    onSecondaryContainer = Color(0xFFD6E6FF),
-    tertiary = NexioVioletBright,
+    secondaryContainer = accent.darkSecondary.copy(alpha = 0.20f),
+    onSecondaryContainer = Color(0xFFE4EEFF),
+    tertiary = accent.darkTertiary,
     onTertiary = Color(0xFF1F0C47),
-    tertiaryContainer = Color(0xFF2E1E5C),
-    onTertiaryContainer = Color(0xFFE9DDFF),
+    tertiaryContainer = accent.darkTertiary.copy(alpha = 0.20f),
+    onTertiaryContainer = Color(0xFFF3ECFF),
     background = DarkBackground,
     onBackground = DarkOnBackground,
     surface = DarkSurface,
@@ -102,19 +75,19 @@ private val DarkColorScheme = darkColorScheme(
     onError = Color(0xFF3E0713),
 )
 
-private val LightColorScheme = lightColorScheme(
-    primary = NexioCobaltDeep,
+private fun buildLightColorScheme(accent: AccentPreset): ColorScheme = lightColorScheme(
+    primary = accent.lightPrimary,
     onPrimary = Color.White,
-    primaryContainer = Color(0xFFDCE8FF),
-    onPrimaryContainer = Color(0xFF082058),
-    secondary = NexioCyanOcean,
+    primaryContainer = accent.lightPrimary.copy(alpha = 0.14f),
+    onPrimaryContainer = Color(0xFF0B1936),
+    secondary = accent.lightSecondary,
     onSecondary = Color.White,
-    secondaryContainer = Color(0xFFD0F2FA),
-    onSecondaryContainer = Color(0xFF063240),
-    tertiary = NexioVioletRoyal,
+    secondaryContainer = accent.lightSecondary.copy(alpha = 0.14f),
+    onSecondaryContainer = Color(0xFF08223C),
+    tertiary = accent.lightTertiary,
     onTertiary = Color.White,
-    tertiaryContainer = Color(0xFFEDE9FE),
-    onTertiaryContainer = Color(0xFF2E1065),
+    tertiaryContainer = accent.lightTertiary.copy(alpha = 0.14f),
+    onTertiaryContainer = Color(0xFF28104E),
     background = LightBackground,
     onBackground = LightOnBackground,
     surface = LightSurface,
@@ -128,16 +101,50 @@ private val LightColorScheme = lightColorScheme(
     onError = Color.White,
 )
 
+private fun buildExtendedColors(
+    useDark: Boolean,
+    accent: AccentPreset,
+): NexioExtendedColors = if (useDark) {
+    NexioExtendedColors(
+        cyanGlow = accent.darkPrimary,
+        cobaltGlow = accent.darkSecondary,
+        violetGlow = accent.darkTertiary,
+        success = StatusSuccessDark,
+        warning = StatusWarningDark,
+        glassSurface = Color(0xB80E1935),
+        glassBorder = accent.darkPrimary.copy(alpha = 0.30f),
+        gradientStart = Color(0xFF040916),
+        gradientEnd = Color(0xFF0D1B3E),
+        splashBackground = Color(0xFF020A2B),
+        isDark = true,
+    )
+} else {
+    NexioExtendedColors(
+        cyanGlow = accent.lightPrimary,
+        cobaltGlow = accent.lightSecondary,
+        violetGlow = accent.lightTertiary,
+        success = StatusSuccessLight,
+        warning = StatusWarningLight,
+        glassSurface = Color(0xD9FFFFFF),
+        glassBorder = accent.lightPrimary.copy(alpha = 0.24f),
+        gradientStart = Color(0xFFF2F6FD),
+        gradientEnd = Color(0xFFE3ECFB),
+        splashBackground = Color(0xFF020A2B),
+        isDark = false,
+    )
+}
+
 val NexioShapes = Shapes(
-    small = RoundedCornerShape(12.dp),
-    medium = RoundedCornerShape(18.dp),
+    small = RoundedCornerShape(14.dp),
+    medium = RoundedCornerShape(20.dp),
     large = RoundedCornerShape(24.dp),
-    extraLarge = RoundedCornerShape(30.dp),
+    extraLarge = RoundedCornerShape(28.dp),
 )
 
 @Composable
 fun NexioTheme(
     themeMode: ThemeMode = ThemeMode.SYSTEM,
+    accentPreset: AccentPreset = AccentPreset.CYAN,
     forceDarkSystemBars: Boolean = false,
     content: @Composable () -> Unit,
 ) {
@@ -148,8 +155,8 @@ fun NexioTheme(
         ThemeMode.DARK -> true
     }
 
-    val colorScheme = if (useDark) DarkColorScheme else LightColorScheme
-    val extendedColors = if (useDark) DarkExtendedColors else LightExtendedColors
+    val colorScheme = if (useDark) buildDarkColorScheme(accentPreset) else buildLightColorScheme(accentPreset)
+    val extendedColors = buildExtendedColors(useDark = useDark, accent = accentPreset)
 
     val view = LocalView.current
     if (!view.isInEditMode) {
