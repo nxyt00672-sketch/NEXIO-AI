@@ -365,7 +365,7 @@ class NexioFoundationTest {
             saveApiKey("gemini", "AIzaSyValidMockKey12345")
         }
         val provider = FakeAiProvider(
-            failFirstGenerateCalls = 1,
+            failFirstGenerateCalls = 4,
             retryableError = AiError.RateLimited("Rate limit reached"),
         )
         val connectionManager = com.example.core.ai.ConnectionManager(
@@ -1540,6 +1540,995 @@ class NexioFoundationTest {
 
         connectionManager.release()
         assertTrue(keyStore.hasApiKey("gemini"))
+    }
+
+    @Test
+    fun `gemini model normalization upgrades legacy prefixed ids and filters embedding models`() = runTest {
+        assertEquals("gemini-4-hydrogen", GeminiApiClient.normalizeModelId("models/gemini-4-hydrogen"))
+        assertEquals("gemini-3.8-flash", GeminiApiClient.normalizeModelId("models/gemini-3.8-flash"))
+        assertEquals("gemini-4-hydrogen", GeminiApiClient.normalizeModelId("models/gemini-2.5-flash"))
+        assertEquals("gemini-4-hydrogen", GeminiApiClient.normalizeModelId("gemini-2.0-flash-lite"))
+        assertEquals("gemini-4-hydrogen", GeminiApiClient.normalizeModelId("gemini-2.5-pro"))
+        assertEquals("gemini-4-hydrogen", GeminiApiClient.normalizeModelId(""))
+
+        val healthJson = """
+            {
+              "models": [
+                {"name": "models/gemini-embedding-001", "supportedGenerationMethods": ["embedContent"]},
+                {"name": "models/gemini-3.8-flash", "supportedGenerationMethods": ["generateContent"]}
+              ]
+            }
+        """.trimIndent()
+        val mockInterceptor = Interceptor { chain ->
+            Response.Builder()
+                .request(chain.request())
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body(healthJson.toResponseBody("application/json".toMediaType()))
+                .build()
+        }
+        val client = GeminiApiClient(
+            baseUrl = "https://mock.local",
+            httpClient = OkHttpClient.Builder().addInterceptor(mockInterceptor).build(),
+        )
+        val health = client.checkHealth("AIzaSyValidMockKey12345", "models/gemini-4-hydrogen")
+        assertTrue(health is AiHealthResult.Healthy)
+        val healthy = health as AiHealthResult.Healthy
+        assertFalse(healthy.availableModels.contains("gemini-embedding-001"))
+        assertTrue(healthy.availableModels.contains("gemini-3.8-flash"))
+        assertEquals("gemini-3.8-flash", healthy.activeModel)
+    }
+
+    @Test
+    fun `audio filter engine processes 10ms frames preserves speech and isolates external denoiser errors`() = runTest {
+        val dispatcher = kotlinx.coroutines.test.StandardTestDispatcher(testScheduler)
+        val throwingExternal = object : com.example.modules.voice.ExternalFrameDenoiser {
+            override val name = "ExternalRNNoise"
+            override fun process10MsFrame(frame: FloatArray, sampleRateHz: Int): FloatArray {
+                error("Native library not loaded")
+            }
+        }
+        val engine = com.example.modules.voice.AudioFilterEngine(externalDenoiser = throwingExternal)
+        val speechSamples = synthToneWaveform(
+            sampleCount = 3200, // 200 ms = 20 frames of 10 ms @ 16 kHz
+            frequenciesHz = floatArrayOf(180f, 520f),
+            weights = floatArrayOf(0.6f, 0.4f),
+            amplitude = 0.4f,
+            modulateEnvelope = false,
+        )
+
+        val filtered = engine.processBuffer(speechSamples, 16_000)
+        assertEquals(speechSamples.size, filtered.size)
+        assertTrue(engine.state.value.fallbackActive)
+        assertTrue(engine.state.value.framesProcessed >= 20L)
+        assertTrue(engine.state.value.errorNote?.contains("built-in 10 ms DSP") == true)
+
+        // Toggle bypass returns exact input without error
+        engine.setEnabled(false)
+        assertFalse(engine.state.value.enabled)
+        assertEquals(speechSamples, engine.processBuffer(speechSamples, 16_000))
+
+        // VoiceModule toggles audio filter & cleans buffers cleanly on stop
+        val keyStore = InMemoryApiKeyStore().apply {
+            saveApiKey("gemini", "AIzaSyFilterTestKey1234567890")
+        }
+        val connectionManager = com.example.core.ai.ConnectionManager(
+            context = TestPrefsContext(),
+            keyStore = keyStore,
+            provider = FakeAiProvider(),
+        )
+        val voice = com.example.modules.voice.VoiceModule(
+            context = TestPrefsContext(),
+            connectionManager = connectionManager,
+            characterModule = com.example.modules.character.CharacterModule(dispatcher = dispatcher),
+            dispatcher = dispatcher,
+            enablePlatformSpeechApis = false,
+            audioFilterEngine = engine,
+        )
+        voice.setAudioFilterEnabled(true)
+        testScheduler.advanceUntilIdle()
+        assertTrue(voice.state.value.audioFilter.enabled)
+        assertEquals(com.example.modules.voice.NoiseFilterMode.BALANCED, voice.state.value.audioFilter.mode)
+        voice.setNoiseFilterMode(com.example.modules.voice.NoiseFilterMode.STRONG)
+        testScheduler.advanceUntilIdle()
+        assertEquals(com.example.modules.voice.NoiseFilterMode.STRONG, voice.state.value.audioFilter.mode)
+    }
+
+    @Test
+    fun `natural female tts helper selects female voice strips markdown and wires chat speech`() = runTest {
+        val candidates = listOf(
+            com.example.modules.voice.VoiceCandidateMeta(
+                name = "hi-in-x-hid-local",
+                localeTag = "hi-IN",
+                isNetworkConnectionRequired = false,
+                quality = 400,
+                features = setOf("male"),
+            ),
+            com.example.modules.voice.VoiceCandidateMeta(
+                name = "hi-in-x-hia-local",
+                localeTag = "hi-IN",
+                isNetworkConnectionRequired = false,
+                quality = 400,
+                features = setOf("female"),
+            ),
+            com.example.modules.voice.VoiceCandidateMeta(
+                name = "en-us-x-sfg-local",
+                localeTag = "en-US",
+                isNetworkConnectionRequired = false,
+                quality = 400,
+                features = setOf("female"),
+            ),
+        )
+        assertEquals(1, com.example.modules.voice.NexioVoiceTtsHelper.selectBestFemaleVoiceIndex(candidates, "hi-IN"))
+        assertEquals(2, com.example.modules.voice.NexioVoiceTtsHelper.selectBestFemaleVoiceIndex(candidates, "en-US"))
+
+        val spoken = com.example.modules.voice.NexioVoiceTtsHelper.prepareTextForNaturalSpeech(
+            "**Namaste!**\n- Check [AI Studio](https://aistudio.google.com) for `API` setup.",
+        )
+        assertFalse(spoken.contains("**"))
+        assertFalse(spoken.contains("https://"))
+        assertTrue(spoken.contains("Namaste!"))
+        assertTrue(spoken.contains("AI Studio"))
+
+        // Chat auto-speak callback fires cleanly when enabled without blocking ChatModule
+        val dispatcher = kotlinx.coroutines.test.StandardTestDispatcher(testScheduler)
+        val keyStore = InMemoryApiKeyStore().apply {
+            saveApiKey("gemini", "AIzaSyTtsChatTestKey1234567890")
+        }
+        val connectionManager = com.example.core.ai.ConnectionManager(
+            context = TestPrefsContext(),
+            keyStore = keyStore,
+            provider = FakeAiProvider(),
+        )
+        assertTrue(connectionManager.ensureConnectedOrRecover())
+        val voice = com.example.modules.voice.VoiceModule(
+            context = TestPrefsContext(),
+            connectionManager = connectionManager,
+            characterModule = com.example.modules.character.CharacterModule(dispatcher = dispatcher),
+            dispatcher = dispatcher,
+            enablePlatformSpeechApis = false,
+        )
+        voice.setChatAutoSpeakEnabled(true)
+        var autoSpokenCount = 0
+        val chatModule = com.example.modules.chat.ChatModule(
+            connectionManager = connectionManager,
+            dispatcher = dispatcher,
+            onAssistantReply = { id, text ->
+                if (voice.state.value.chatAutoSpeakEnabled) {
+                    autoSpokenCount++
+                    voice.speakChatMessage(id, text)
+                }
+            },
+        )
+        chatModule.sendMessage("Hello NEXIO")
+        testScheduler.advanceUntilIdle()
+        assertEquals(1, autoSpokenCount)
+        assertTrue(connectionManager.state.value.isReady)
+    }
+
+    @Test
+    fun `tts and audio models are excluded from chat discovery and multiturn or high demand errors auto fallback`() = runTest {
+        assertTrue(GeminiApiClient.isNonConversationalModel("models/gemini-2.5-flash-preview-tts"))
+        assertTrue(GeminiApiClient.isNonConversationalModel("gemini-2.5-flash-native-audio-preview"))
+        assertTrue(GeminiApiClient.isNonConversationalModel("gemini-2.0-flash-live-001"))
+        assertFalse(GeminiApiClient.isNonConversationalModel("gemini-4-hydrogen"))
+        assertFalse(GeminiApiClient.isNonConversationalModel("gemini-2.5-flash"))
+
+        assertEquals("gemini-4-hydrogen", GeminiApiClient.normalizeModelId("models/gemini-2.5-flash-preview-tts"))
+        assertEquals("gemini-4-hydrogen", GeminiApiClient.normalizeModelId("gemini-3-flash-tts"))
+
+        val requestedPaths = mutableListOf<String>()
+        val mockInterceptor = Interceptor { chain ->
+            val req = chain.request()
+            val path = req.url.encodedPath
+            requestedPaths.add(path)
+            when {
+                path.endsWith("/v1beta/models") -> {
+                    val body = """
+                        {
+                          "models": [
+                            {"name": "models/gemini-2.5-flash-preview-tts", "supportedGenerationMethods": ["generateContent"]},
+                            {"name": "models/gemini-2.5-flash-native-audio-preview", "supportedGenerationMethods": ["generateContent"]},
+                            {"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"]}
+                          ]
+                        }
+                    """.trimIndent()
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(body.toResponseBody("application/json".toMediaType()))
+                        .build()
+                }
+                path.contains("gemini-4-hydrogen") -> {
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(400)
+                        .message("Bad Request")
+                        .body(
+                            """{"error":{"status":"INVALID_ARGUMENT","message":"Multiturn chat is not enabled for models/gemini-2.5-flash-preview-tts"}}"""
+                                .toResponseBody("application/json".toMediaType()),
+                        )
+                        .build()
+                }
+                path.contains("gemini-3.8-flash") -> {
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(503)
+                        .message("Service Unavailable")
+                        .body(
+                            """{"error":{"status":"UNAVAILABLE","message":"This model is currently experiencing high demand."}}"""
+                                .toResponseBody("application/json".toMediaType()),
+                        )
+                        .build()
+                }
+                path.contains("gemini-2.5-flash:") -> {
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(
+                            """{"candidates":[{"content":{"parts":[{"text":"Namaste! Chat ready via conversational Gemini."}]}}]}"""
+                                .toResponseBody("application/json".toMediaType()),
+                        )
+                        .build()
+                }
+                else -> {
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(404)
+                        .message("Not Found")
+                        .body("""{"error":{"status":"NOT_FOUND","message":"Model not found"}}""".toResponseBody("application/json".toMediaType()))
+                        .build()
+                }
+            }
+        }
+
+        val client = GeminiApiClient(
+            baseUrl = "https://mock.local",
+            maxRetryAttempts = 1,
+            baseRetryDelayMs = 1L,
+            maxRetryDelayMs = 2L,
+            httpClient = OkHttpClient.Builder().addInterceptor(mockInterceptor).build(),
+        )
+        val health = client.checkHealth("AIzaSyValidMockKey12345", "gemini-2.5-flash-preview-tts")
+        assertTrue(health is AiHealthResult.Healthy)
+        val healthy = health as AiHealthResult.Healthy
+        assertFalse(healthy.availableModels.any { it.contains("tts") || it.contains("audio") })
+        assertEquals(listOf("gemini-2.5-flash"), healthy.availableModels)
+        assertEquals("gemini-2.5-flash", healthy.activeModel)
+
+        val keyStore = InMemoryApiKeyStore().apply {
+            saveApiKey("gemini", "AIzaSyValidMockKey12345")
+        }
+        val manager = com.example.core.ai.ConnectionManager(
+            context = TestPrefsContext(),
+            keyStore = keyStore,
+            provider = client,
+        )
+        // Attempting to select a TTS model resolves cleanly to default conversational model
+        manager.selectModel("models/gemini-2.5-flash-preview-tts")
+        assertEquals("gemini-4-hydrogen", manager.state.value.selectedModelId)
+
+        // Generate falls back across 400 multiturn-not-enabled -> 503 high demand -> discovered gemini-2.5-flash
+        val reply = manager.generateContent("Namaste NEXIO")
+        assertTrue(reply is com.example.core.ai.AiGenerationResult.Success)
+        val success = reply as com.example.core.ai.AiGenerationResult.Success
+        assertEquals("gemini-2.5-flash", success.modelId)
+        assertTrue(success.text.contains("Namaste!"))
+        assertFalse(requestedPaths.any { it.contains("preview-tts") || it.contains("native-audio") })
+        assertTrue(manager.state.value.status is com.example.core.ai.ConnectionStatus.Connected)
+        assertTrue(keyStore.hasApiKey("gemini"))
+    }
+
+    @Test
+    fun `user profile datastore persists name age onboarding skip and injects name into gemini system context`() = runTest {
+        val tempDir = java.nio.file.Files.createTempDirectory("nexio_profile_test").toFile()
+        val storeFile = java.io.File(tempDir, "nexio_user_profile.preferences_pb")
+        val dataStore = androidx.datastore.preferences.core.PreferenceDataStoreFactory.create(
+            scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO),
+            produceFile = { storeFile },
+        )
+
+        try {
+            val profileStore = com.example.core.profile.UserProfileStore(dataStore = dataStore)
+            val initial = profileStore.awaitLoaded()
+            assertFalse(initial.onboardingCompleted)
+            assertEquals("", initial.preferredName)
+
+            val saved = profileStore.saveProfile(
+                preferredName = "  Saif Raja  ",
+                ageInput = "24",
+                markOnboardingCompleted = true,
+            )
+            assertTrue(saved.isLoaded)
+            assertTrue(saved.onboardingCompleted)
+            assertEquals("Saif Raja", saved.preferredName)
+            assertEquals(24, saved.age)
+
+            // Invalid age (>120) is ignored safely while preserving name & completion
+            val invalidAgeSave = profileStore.saveProfile(
+                preferredName = "Boss",
+                ageInput = "999",
+                markOnboardingCompleted = true,
+            )
+            assertEquals("Boss", invalidAgeSave.preferredName)
+            assertEquals(null, invalidAgeSave.age)
+            assertTrue(invalidAgeSave.onboardingCompleted)
+
+            // Verify ConnectionManager injects saved preferred name into Gemini systemInstruction
+            var capturedSystemInstruction: String? = null
+            val capturingProvider = object : com.example.core.ai.AiProvider {
+                override val providerId = com.example.core.ai.AiProviderId.GEMINI
+                override val supportedModels = listOf(
+                    com.example.core.ai.AiModelOption("gemini-4-hydrogen", "Gemini 4 Hydrogen", "Flagship"),
+                )
+                override suspend fun checkHealth(apiKey: String, preferredModelId: String): AiHealthResult =
+                    AiHealthResult.Healthy(providerId, preferredModelId, listOf(preferredModelId), 15L)
+                override suspend fun generateContent(
+                    apiKey: String,
+                    request: com.example.core.ai.AiGenerationRequest,
+                ): com.example.core.ai.AiGenerationResult {
+                    capturedSystemInstruction = request.systemInstruction
+                    return com.example.core.ai.AiGenerationResult.Success("Hello Boss!", request.modelId, 20L)
+                }
+            }
+
+            val keyStore = InMemoryApiKeyStore().apply {
+                saveApiKey("gemini", "AIzaSyValidMockKey12345")
+            }
+            val connectionManager = com.example.core.ai.ConnectionManager(
+                context = TestPrefsContext(),
+                keyStore = keyStore,
+                provider = capturingProvider,
+                userProfileStore = profileStore,
+            )
+            val result = connectionManager.generateContent(
+                prompt = "Hi NEXIO",
+                systemInstruction = "You are NEXIO.",
+            )
+            assertTrue(result is com.example.core.ai.AiGenerationResult.Success)
+            assertTrue(capturedSystemInstruction?.contains("Boss") == true)
+            assertTrue(capturedSystemInstruction?.contains("You are NEXIO.") == true)
+
+            // Verify permission snapshot tracks all 4 onboarding/settings permissions cleanly
+            val snapshot = com.example.core.permissions.NexioPermissionSnapshot(
+                microphoneGranted = true,
+                notificationsGranted = false,
+                accessibilityEnabled = true,
+                overlayGranted = false,
+            )
+            assertEquals(2, snapshot.grantedCount)
+            assertTrue(snapshot.isGranted(com.example.core.permissions.NexioPermissionType.MICROPHONE))
+            assertFalse(snapshot.isGranted(com.example.core.permissions.NexioPermissionType.NOTIFICATIONS))
+            assertTrue(snapshot.isGranted(com.example.core.permissions.NexioPermissionType.ACCESSIBILITY))
+            assertFalse(snapshot.isGranted(com.example.core.permissions.NexioPermissionType.OVERLAY))
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `chat replies support like toggling and clean listen stop without dropping connection`() = runTest {
+        val dispatcher = kotlinx.coroutines.test.StandardTestDispatcher(testScheduler)
+        val keyStore = InMemoryApiKeyStore().apply {
+            saveApiKey("gemini", "AIzaSyLikeSpeakTestKey12345678")
+        }
+        val connectionManager = com.example.core.ai.ConnectionManager(
+            context = TestPrefsContext(),
+            keyStore = keyStore,
+            provider = FakeAiProvider(),
+        )
+        assertTrue(connectionManager.ensureConnectedOrRecover())
+
+        val character = com.example.modules.character.CharacterModule(dispatcher = dispatcher)
+        val voice = com.example.modules.voice.VoiceModule(
+            context = TestPrefsContext(),
+            connectionManager = connectionManager,
+            characterModule = character,
+            dispatcher = dispatcher,
+            enablePlatformSpeechApis = false,
+        )
+        val chatModule = com.example.modules.chat.ChatModule(
+            connectionManager = connectionManager,
+            dispatcher = dispatcher,
+        )
+
+        chatModule.sendMessage("Tell me a calm morning tip")
+        testScheduler.advanceUntilIdle()
+
+        val userMsg = chatModule.state.value.messages[0]
+        val assistantMsg = chatModule.state.value.messages[1]
+        assertFalse(assistantMsg.isLiked)
+
+        // Toggle Like on assistant message -> updates immutably; USER message remains unliked
+        chatModule.toggleLikeMessage(assistantMsg.id)
+        chatModule.toggleLikeMessage(userMsg.id)
+        assertTrue(chatModule.state.value.messages[1].isLiked)
+        assertFalse(chatModule.state.value.messages[0].isLiked)
+
+        // Toggle Like again -> unlikes cleanly
+        chatModule.toggleLikeMessage(assistantMsg.id)
+        assertFalse(chatModule.state.value.messages[1].isLiked)
+
+        // Speak & stop cleanly without dropping active Gemini connection
+        voice.speakChatMessage(assistantMsg.id, assistantMsg.text)
+        voice.stopSpeaking()
+        assertFalse(voice.state.value.isSpeaking)
+        assertEquals(null, voice.state.value.activeChatMessageIdSpeaking)
+        assertTrue(connectionManager.state.value.isReady)
+
+        // Verify italic/markdown sanitization in NexioVoiceTtsHelper
+        val naturalSpeech = com.example.modules.voice.NexioVoiceTtsHelper.prepareTextForNaturalSpeech(
+            "Take a *deep* breath and **relax**.",
+        )
+        assertEquals("Take a deep breath and relax.", naturalSpeech)
+    }
+
+    @Test
+    fun `youtube automation researches ideas drafts package persists local queue runs batch and gates external launch`() = runTest {
+        val tempDir = java.nio.file.Files.createTempDirectory("nexio_yt_queue_test").toFile()
+        val storeFile = java.io.File(tempDir, "nexio_automation_store.preferences_pb")
+        val dataStore = androidx.datastore.preferences.core.PreferenceDataStoreFactory.create(
+            scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO),
+            produceFile = { storeFile },
+        )
+
+        try {
+            val dispatcher = kotlinx.coroutines.test.StandardTestDispatcher(testScheduler)
+            val queueStore = com.example.modules.automation.AutomationQueueStore(dataStore)
+            var failTopicMatches: String? = null
+            val ytProvider = object : com.example.core.ai.AiProvider {
+                override val providerId = com.example.core.ai.AiProviderId.GEMINI
+                override val supportedModels = listOf(
+                    com.example.core.ai.AiModelOption("gemini-4-hydrogen", "Gemini 4 Hydrogen", "Flagship"),
+                )
+                override suspend fun checkHealth(apiKey: String, preferredModelId: String): AiHealthResult =
+                    AiHealthResult.Healthy(providerId, preferredModelId, listOf(preferredModelId), 15L)
+
+                override suspend fun generateContent(
+                    apiKey: String,
+                    request: com.example.core.ai.AiGenerationRequest,
+                ): com.example.core.ai.AiGenerationResult {
+                    val failMarker = failTopicMatches
+                    if (failMarker != null && request.prompt.contains(failMarker)) {
+                        return com.example.core.ai.AiGenerationResult.Failure(
+                            AiError.NetworkUnavailable("Simulated transient network error"),
+                        )
+                    }
+                    val text = if (request.prompt.contains("Research YouTube video ideas")) {
+                        """{"ideas":[{"title":"5 Kotlin Compose Tricks","keyword":"jetpack compose tips","angle":"Fast dev workflow"},{"title":"Build AI Agents on Android","keyword":"android ai assistant","angle":"Practical guide"}],"keywords":["jetpack compose tips","android ai","kotlin"]}"""
+                    } else {
+                        """{"title":"5 Kotlin Compose Tricks You Will Love","hook":"Stop writing boilerplate Compose screens today!","description":"Learn 5 practical Jetpack Compose patterns in minutes.","tags":["kotlin","compose","android"],"chapters":"00:00 Intro\n01:10 State Hoisting\n03:00 Wrap Up","scriptOutline":"1. Hook\n2. Live tips\n3. CTA"}"""
+                    }
+                    return com.example.core.ai.AiGenerationResult.Success(text, request.modelId, 20L)
+                }
+            }
+
+            val keyStore = InMemoryApiKeyStore().apply {
+                saveApiKey("gemini", "AIzaSyYouTubeAutomationKey12345")
+            }
+            val connectionManager = com.example.core.ai.ConnectionManager(
+                context = TestPrefsContext(),
+                keyStore = keyStore,
+                provider = ytProvider,
+            )
+            assertTrue(connectionManager.ensureConnectedOrRecover())
+
+            val ytModule = com.example.modules.automation.YouTubeAutomationModule(
+                connectionManager = connectionManager,
+                queueStore = queueStore,
+                dispatcher = dispatcher,
+                batchStepPaceMs = 1L,
+            )
+            testScheduler.advanceUntilIdle()
+
+            // 1. Research topics & keywords
+            ytModule.updateResearchQuery("Jetpack Compose")
+            ytModule.selectFormat(com.example.modules.automation.YouTubeContentFormat.TUTORIAL)
+            ytModule.researchTopicsAndKeywords()
+            testScheduler.advanceUntilIdle()
+
+            assertEquals(2, ytModule.state.value.ideaSuggestions.size)
+            assertEquals(listOf("jetpack compose tips", "android ai", "kotlin"), ytModule.state.value.researchedKeywords)
+
+            // 2. Load idea and draft full package (Title, Hook, Description, Tags, Chapters)
+            ytModule.selectIdeaSuggestion(ytModule.state.value.ideaSuggestions.first())
+            ytModule.draftVideoPackage()
+            testScheduler.advanceUntilIdle()
+
+            assertEquals("5 Kotlin Compose Tricks You Will Love", ytModule.state.value.draftTitle)
+            assertTrue(ytModule.state.value.draftHook.contains("Compose"))
+            assertTrue(ytModule.state.value.draftChapters.contains("00:00 Intro"))
+            assertTrue(ytModule.state.value.draftTags.contains("kotlin"))
+
+            // 3. Save workbench item + add batch ideas (one will fail safely, one will succeed)
+            val savedReady = ytModule.saveWorkbenchToQueue()
+            assertTrue(savedReady != null)
+            val failingIdea = ytModule.addIdeaToQueue("Broken Topic Network Test")
+            val passingIdea = ytModule.addIdeaToQueue("Compose Navigation Guide")
+            assertTrue(failingIdea != null && passingIdea != null)
+            testScheduler.advanceUntilIdle()
+            ytModule.awaitPersistence()
+
+            // Verify DataStore persistence into a fresh module instance
+            val reloadedModule = com.example.modules.automation.YouTubeAutomationModule(
+                connectionManager = connectionManager,
+                queueStore = queueStore,
+                dispatcher = dispatcher,
+                batchStepPaceMs = 1L,
+            )
+            testScheduler.advanceUntilIdle()
+            reloadedModule.syncFromStore()
+            assertEquals(3, reloadedModule.state.value.queueItems.size)
+
+            // 4. Run batch draft queue with isolated failure on one item
+            failTopicMatches = "Broken Topic Network Test"
+            reloadedModule.runBatchDraftQueue()
+            testScheduler.advanceUntilIdle()
+
+            val afterBatch = reloadedModule.state.value.queueItems
+            val failedItem = afterBatch.first { it.id == failingIdea!!.id }
+            val draftedItem = afterBatch.first { it.id == passingIdea!!.id }
+            assertEquals(com.example.modules.automation.YouTubeQueueStatus.FAILED, failedItem.status)
+            assertTrue(failedItem.errorNote?.contains("network", ignoreCase = true) == true)
+            assertEquals(com.example.modules.automation.YouTubeQueueStatus.READY, draftedItem.status)
+            assertTrue(draftedItem.hasCompleteDraft())
+            assertTrue(connectionManager.state.value.hasKeyStored)
+
+            // Subsequent request restores Connected cleanly without dropping key
+            failTopicMatches = null
+            reloadedModule.draftVideoPackage("Recovered Compose Topic")
+            testScheduler.advanceUntilIdle()
+            assertTrue(connectionManager.state.value.isReady)
+
+            // 5. Launch confirmation & URL validation without dropping connection
+            assertEquals(
+                "https://studio.youtube.com",
+                com.example.modules.automation.YouTubeDraftParser.resolveStudioOrChannelUrl(""),
+            )
+            assertEquals(
+                "https://www.youtube.com/@NexioCreator",
+                com.example.modules.automation.YouTubeDraftParser.resolveStudioOrChannelUrl("@NexioCreator"),
+            )
+
+            reloadedModule.requestLaunchConfirmation(
+                com.example.modules.automation.YouTubeLaunchKind.OPEN_SEARCH,
+                queueItemId = draftedItem.id,
+            )
+            assertTrue(reloadedModule.state.value.pendingLaunch != null)
+
+            // Cancel first -> stays READY
+            reloadedModule.confirmLaunch(confirmed = false)
+            assertEquals(null, reloadedModule.state.value.pendingLaunch)
+            assertEquals(
+                com.example.modules.automation.YouTubeQueueStatus.READY,
+                reloadedModule.state.value.queueItems.first { it.id == draftedItem.id }.status,
+            )
+
+            // Confirm & succeed -> marks OPENED
+            reloadedModule.requestLaunchConfirmation(
+                com.example.modules.automation.YouTubeLaunchKind.OPEN_SEARCH,
+                queueItemId = draftedItem.id,
+            )
+            reloadedModule.confirmLaunch(confirmed = true, succeeded = true)
+            assertEquals(
+                com.example.modules.automation.YouTubeQueueStatus.OPENED,
+                reloadedModule.state.value.queueItems.first { it.id == draftedItem.id }.status,
+            )
+            assertTrue(connectionManager.state.value.isReady)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `automation rules engine executes trigger to draft to confirmed action persists rules and isolates failures`() = runTest {
+        val tempDir = java.nio.file.Files.createTempDirectory("nexio_rules_test").toFile()
+        val storeFile = java.io.File(tempDir, "nexio_rules_store.preferences_pb")
+        val dataStore = androidx.datastore.preferences.core.PreferenceDataStoreFactory.create(
+            scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO),
+            produceFile = { storeFile },
+        )
+
+        try {
+            val dispatcher = kotlinx.coroutines.test.StandardTestDispatcher(testScheduler)
+            val queueStore = com.example.modules.automation.AutomationQueueStore(dataStore)
+            var shouldFailAi = false
+            val rulesProvider = object : com.example.core.ai.AiProvider {
+                override val providerId = com.example.core.ai.AiProviderId.GEMINI
+                override val supportedModels = listOf(
+                    com.example.core.ai.AiModelOption("gemini-4-hydrogen", "Gemini 4 Hydrogen", "Flagship"),
+                )
+                override suspend fun checkHealth(apiKey: String, preferredModelId: String): AiHealthResult =
+                    AiHealthResult.Healthy(providerId, preferredModelId, listOf(preferredModelId), 10L)
+
+                override suspend fun generateContent(
+                    apiKey: String,
+                    request: com.example.core.ai.AiGenerationRequest,
+                ): com.example.core.ai.AiGenerationResult {
+                    if (shouldFailAi) {
+                        return com.example.core.ai.AiGenerationResult.Failure(
+                            AiError.Timeout("Simulated AI timeout"),
+                        )
+                    }
+                    val text = if (request.prompt.contains("Prepare a complete YouTube video content package")) {
+                        """{"title":"Automated Prep Title","hook":"Quick creator hook","description":"Prepared automatically by rule.","tags":"automation, creator","chapters":"00:00 Start","scriptOutline":"1. Intro"}"""
+                    } else {
+                        "Focus Note: Film intro, review script, export cleanly."
+                    }
+                    return com.example.core.ai.AiGenerationResult.Success(text, request.modelId, 12L)
+                }
+            }
+
+            val keyStore = InMemoryApiKeyStore().apply {
+                saveApiKey("gemini", "AIzaSyAutomationRulesKey12345")
+            }
+            val connectionManager = com.example.core.ai.ConnectionManager(
+                context = TestPrefsContext(),
+                keyStore = keyStore,
+                provider = rulesProvider,
+            )
+            assertTrue(connectionManager.ensureConnectedOrRecover())
+
+            val ytModule = com.example.modules.automation.YouTubeAutomationModule(
+                connectionManager = connectionManager,
+                queueStore = queueStore,
+                dispatcher = dispatcher,
+                batchStepPaceMs = 1L,
+            )
+            val engine = com.example.modules.automation.AutomationRulesEngine(
+                connectionManager = connectionManager,
+                queueStore = queueStore,
+                youTubeModule = ytModule,
+                dispatcher = dispatcher,
+                stepPaceMs = 1L,
+            )
+            testScheduler.advanceUntilIdle()
+
+            // Create custom rule & verify persistence across restart
+            val customRule = engine.createRule(
+                nameRaw = "Evening Note Prep",
+                triggerType = com.example.modules.automation.AutomationTriggerType.MANUAL_ONE_TAP,
+                promptRaw = "Summarize my 2 evening creator tasks",
+                actionType = com.example.modules.automation.AutomationActionType.SHARE_NOTE_DRAFT,
+                targetRaw = "Notes",
+                scheduleRaw = "Daily 20:00",
+            )
+            assertTrue(customRule != null)
+            testScheduler.advanceUntilIdle()
+            engine.awaitPersistence()
+
+            val reloadedEngine = com.example.modules.automation.AutomationRulesEngine(
+                connectionManager = connectionManager,
+                queueStore = queueStore,
+                youTubeModule = ytModule,
+                dispatcher = dispatcher,
+                stepPaceMs = 1L,
+            )
+            testScheduler.advanceUntilIdle()
+            reloadedEngine.syncFromStore()
+            assertTrue(reloadedEngine.state.value.rules.any { it.id == customRule!!.id })
+
+            // Run custom rule -> enters AWAITING_CONFIRMATION -> cancel -> CANCELLED
+            reloadedEngine.runRule(customRule!!.id)
+            testScheduler.advanceUntilIdle()
+            assertTrue(reloadedEngine.state.value.pendingConfirmation != null)
+            reloadedEngine.confirmRuleAction(confirmed = false)
+            assertEquals(
+                com.example.modules.automation.AutomationRunStatus.CANCELLED,
+                reloadedEngine.state.value.rules.first { it.id == customRule.id }.lastRunStatus,
+            )
+
+            // Re-run and confirm -> COMPLETED
+            reloadedEngine.runRule(customRule.id)
+            testScheduler.advanceUntilIdle()
+            reloadedEngine.confirmRuleAction(confirmed = true, succeeded = true)
+            assertEquals(
+                com.example.modules.automation.AutomationRunStatus.COMPLETED,
+                reloadedEngine.state.value.rules.first { it.id == customRule.id }.lastRunStatus,
+            )
+
+            // Run built-in YouTube Content Prep rule -> automatically queues into YouTubeAutomationModule
+            reloadedEngine.runRule("rule_yt_prep")
+            testScheduler.advanceUntilIdle()
+            assertTrue(ytModule.state.value.queueItems.any { it.title == "Automated Prep Title" })
+
+            // Simulate Gemini error -> rule marks FAILED cleanly and ConnectionManager stays healthy
+            shouldFailAi = true
+            reloadedEngine.runRule(customRule.id)
+            testScheduler.advanceUntilIdle()
+            val failedRule = reloadedEngine.state.value.rules.first { it.id == customRule.id }
+            assertEquals(com.example.modules.automation.AutomationRunStatus.FAILED, failedRule.lastRunStatus)
+            assertTrue(failedRule.lastError?.contains("timeout", ignoreCase = true) == true)
+            assertTrue(connectionManager.state.value.isReady)
+
+            // Verify alarm parser helper
+            assertEquals(9 to 30, com.example.modules.automation.AutomationRulesEngine.parseHourMinute("09:30"))
+            assertEquals(9 to 0, com.example.modules.automation.AutomationRulesEngine.parseHourMinute("invalid"))
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `youtube queue supports reorder, in-place editing, one-by-one retry, and pause resume stop`() = runTest {
+        val tempDir = java.nio.file.Files.createTempDirectory("nexio_yt_controls_test").toFile()
+        val storeFile = java.io.File(tempDir, "nexio_yt_controls_store.preferences_pb")
+        val dataStore = androidx.datastore.preferences.core.PreferenceDataStoreFactory.create(
+            scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO),
+            produceFile = { storeFile },
+        )
+
+        try {
+            val dispatcher = kotlinx.coroutines.test.StandardTestDispatcher(testScheduler)
+            val queueStore = com.example.modules.automation.AutomationQueueStore(dataStore)
+            var failTopicMatches: String? = null
+            val mockProvider = object : com.example.core.ai.AiProvider {
+                override val providerId = com.example.core.ai.AiProviderId.GEMINI
+                override val supportedModels = listOf(
+                    com.example.core.ai.AiModelOption("gemini-4-hydrogen", "Gemini 4 Hydrogen", "Flagship"),
+                )
+                override suspend fun checkHealth(apiKey: String, preferredModelId: String): AiHealthResult =
+                    AiHealthResult.Healthy(providerId, preferredModelId, listOf(preferredModelId), 10L)
+
+                override suspend fun generateContent(
+                    apiKey: String,
+                    request: com.example.core.ai.AiGenerationRequest,
+                ): com.example.core.ai.AiGenerationResult {
+                    val failToken = failTopicMatches
+                    if (failToken != null && request.prompt.contains(failToken, ignoreCase = true)) {
+                        return com.example.core.ai.AiGenerationResult.Failure(
+                            AiError.Timeout("Simulated retryable timeout"),
+                        )
+                    }
+                    return com.example.core.ai.AiGenerationResult.Success(
+                        text = """{"title":"Drafted Video","hook":"Strong hook","description":"Clean creator summary","tags":"ai, youtube","chapters":"00:00 Intro\n01:00 Demo","scriptOutline":"1. Hook\n2. Build"}""",
+                        modelId = request.modelId,
+                        latencyMs = 15L,
+                    )
+                }
+            }
+            val keyStore = InMemoryApiKeyStore().apply {
+                saveApiKey("gemini", "AIzaSyYouTubeControlsKey12345")
+            }
+            val connectionManager = com.example.core.ai.ConnectionManager(
+                context = TestPrefsContext(),
+                keyStore = keyStore,
+                provider = mockProvider,
+            )
+            assertTrue(connectionManager.ensureConnectedOrRecover())
+
+            val ytModule = com.example.modules.automation.YouTubeAutomationModule(
+                connectionManager = connectionManager,
+                queueStore = queueStore,
+                dispatcher = dispatcher,
+                batchStepPaceMs = 100L,
+            )
+            testScheduler.advanceUntilIdle()
+
+            val itemA = ytModule.addIdeaToQueue("Alpha Topic")!!
+            val itemB = ytModule.addIdeaToQueue("Beta Topic")!!
+            val itemC = ytModule.addIdeaToQueue("Gamma Topic")!!
+            // Queue prepends: [C, B, A]
+            assertEquals(listOf(itemC.id, itemB.id, itemA.id), ytModule.state.value.queueItems.map { it.id })
+
+            // Reorder up / down and verify persisted order
+            ytModule.moveQueueItemUp(itemA.id) // [C, A, B]
+            ytModule.moveQueueItemDown(itemC.id) // [A, C, B]
+            assertEquals(listOf(itemA.id, itemC.id, itemB.id), ytModule.state.value.queueItems.map { it.id })
+            testScheduler.advanceUntilIdle()
+            ytModule.awaitPersistence()
+
+            val reloaded = com.example.modules.automation.YouTubeAutomationModule(
+                connectionManager = connectionManager,
+                queueStore = queueStore,
+                dispatcher = dispatcher,
+                batchStepPaceMs = 100L,
+            )
+            testScheduler.advanceUntilIdle()
+            reloaded.syncFromStore()
+            assertEquals(listOf(itemA.id, itemC.id, itemB.id), reloaded.state.value.queueItems.map { it.id })
+
+            // In-place edit on itemB
+            reloaded.loadQueueItemToWorkbench(itemB.id)
+            assertEquals(itemB.id, reloaded.state.value.editingQueueItemId)
+            reloaded.updateDraftTitle("Edited Beta Title")
+            reloaded.updateDraftDescription("Edited description body")
+            assertTrue(reloaded.updateEditingQueueItem())
+            assertEquals(null, reloaded.state.value.editingQueueItemId)
+            assertEquals(3, reloaded.state.value.queueItems.size)
+            val updatedB = reloaded.state.value.queueItems.first { it.id == itemB.id }
+            assertEquals("Edited Beta Title", updatedB.title)
+            assertEquals(com.example.modules.automation.YouTubeQueueStatus.READY, updatedB.status)
+
+            // One-by-one run failure -> retry -> READY without dropping connection
+            failTopicMatches = "Gamma Topic"
+            reloaded.draftOrRetryQueueItem(itemC.id)
+            testScheduler.advanceUntilIdle()
+            assertEquals(
+                com.example.modules.automation.YouTubeQueueStatus.FAILED,
+                reloaded.state.value.queueItems.first { it.id == itemC.id }.status,
+            )
+            assertTrue(connectionManager.state.value.isReady)
+
+            failTopicMatches = null
+            reloaded.draftOrRetryQueueItem(itemC.id)
+            testScheduler.advanceUntilIdle()
+            assertEquals(
+                com.example.modules.automation.YouTubeQueueStatus.READY,
+                reloaded.state.value.queueItems.first { it.id == itemC.id }.status,
+            )
+
+            // Add 2 more ideas, run batch -> pause after first -> resume -> finishes cleanly
+            val itemD = reloaded.addIdeaToQueue("Delta Topic")!!
+            val itemE = reloaded.addIdeaToQueue("Echo Topic")!!
+            // Reset itemA back to IDEA via edit? Wait: itemA is still IDEA because we only drafted B (manual) & C!
+            reloaded.runBatchDraftQueue()
+            // Advance 50ms: first item finishes Gemini call (0ms mock) and is sitting in delay(100L)
+            testScheduler.advanceTimeBy(50L)
+            testScheduler.runCurrent()
+            assertTrue(reloaded.state.value.isBatchRunning)
+            assertEquals(2, reloaded.state.value.pendingBatchIds.size)
+
+            reloaded.pauseBatchDraftQueue()
+            assertFalse(reloaded.state.value.isBatchRunning)
+            assertTrue(reloaded.state.value.isBatchPaused)
+            assertEquals(2, reloaded.state.value.pendingBatchIds.size)
+
+            reloaded.resumeBatchDraftQueue()
+            testScheduler.advanceUntilIdle()
+            assertFalse(reloaded.state.value.isBatchRunning)
+            assertFalse(reloaded.state.value.isBatchPaused)
+            assertEquals(com.example.modules.automation.YouTubeQueueStatus.READY, reloaded.state.value.queueItems.first { it.id == itemD.id }.status)
+            assertEquals(com.example.modules.automation.YouTubeQueueStatus.READY, reloaded.state.value.queueItems.first { it.id == itemE.id }.status)
+            assertEquals(com.example.modules.automation.YouTubeQueueStatus.READY, reloaded.state.value.queueItems.first { it.id == itemA.id }.status)
+
+            reloaded.recordClipboardCopy("Drafted Video")
+            assertTrue(reloaded.state.value.lastOutcomeNote?.contains("Copied") == true)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `automation rules queue supports reorder, pause resume, retry, draft editing, and confirmed share`() = runTest {
+        val tempDir = java.nio.file.Files.createTempDirectory("nexio_rules_controls_test").toFile()
+        val storeFile = java.io.File(tempDir, "nexio_rules_controls_store.preferences_pb")
+        val dataStore = androidx.datastore.preferences.core.PreferenceDataStoreFactory.create(
+            scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO),
+            produceFile = { storeFile },
+        )
+
+        try {
+            val dispatcher = kotlinx.coroutines.test.StandardTestDispatcher(testScheduler)
+            val queueStore = com.example.modules.automation.AutomationQueueStore(dataStore)
+            var failPromptMatches: String? = null
+            val provider = object : com.example.core.ai.AiProvider {
+                override val providerId = com.example.core.ai.AiProviderId.GEMINI
+                override val supportedModels = listOf(
+                    com.example.core.ai.AiModelOption("gemini-4-hydrogen", "Gemini 4 Hydrogen", "Flagship"),
+                )
+                override suspend fun checkHealth(apiKey: String, preferredModelId: String): AiHealthResult =
+                    AiHealthResult.Healthy(providerId, preferredModelId, listOf(preferredModelId), 10L)
+
+                override suspend fun generateContent(
+                    apiKey: String,
+                    request: com.example.core.ai.AiGenerationRequest,
+                ): com.example.core.ai.AiGenerationResult {
+                    val failToken = failPromptMatches
+                    if (failToken != null && request.prompt.contains(failToken, ignoreCase = true)) {
+                        return com.example.core.ai.AiGenerationResult.Failure(
+                            AiError.Timeout("Simulated workflow timeout"),
+                        )
+                    }
+                    return com.example.core.ai.AiGenerationResult.Success(
+                        text = "Draft output for: ${request.prompt.take(24)}",
+                        modelId = request.modelId,
+                        latencyMs = 10L,
+                    )
+                }
+            }
+            val keyStore = InMemoryApiKeyStore().apply {
+                saveApiKey("gemini", "AIzaSyRulesControlsKey123456")
+            }
+            val connectionManager = com.example.core.ai.ConnectionManager(
+                context = TestPrefsContext(),
+                keyStore = keyStore,
+                provider = provider,
+            )
+            assertTrue(connectionManager.ensureConnectedOrRecover())
+
+            val engine = com.example.modules.automation.AutomationRulesEngine(
+                connectionManager = connectionManager,
+                queueStore = queueStore,
+                dispatcher = dispatcher,
+                stepPaceMs = 100L,
+            )
+            testScheduler.advanceUntilIdle()
+
+            // Reorder default rules & verify persistence
+            val originalOrder = engine.state.value.rules.map { it.id }
+            engine.moveRuleUp(originalOrder[1])
+            val expectedOrder = listOf(originalOrder[1], originalOrder[0], originalOrder[2])
+            assertEquals(expectedOrder, engine.state.value.rules.map { it.id })
+            testScheduler.advanceUntilIdle()
+            engine.awaitPersistence()
+
+            val reloaded = com.example.modules.automation.AutomationRulesEngine(
+                connectionManager = connectionManager,
+                queueStore = queueStore,
+                dispatcher = dispatcher,
+                stepPaceMs = 100L,
+            )
+            testScheduler.advanceUntilIdle()
+            reloaded.syncFromStore()
+            assertEquals(expectedOrder, reloaded.state.value.rules.map { it.id })
+
+            // Edit rule output & request confirmed Share/Open
+            reloaded.updateRuleOutput(originalOrder[1], "Custom edited checklist draft")
+            reloaded.awaitPersistence()
+            assertEquals(
+                "Custom edited checklist draft",
+                reloaded.state.value.rules.first { it.id == originalOrder[1] }.lastOutput,
+            )
+            reloaded.requestRuleActionConfirmation(originalOrder[1])
+            assertEquals(
+                "Custom edited checklist draft",
+                reloaded.state.value.pendingConfirmation?.draftedOutput,
+            )
+            reloaded.confirmRuleAction(confirmed = true, succeeded = true)
+            assertEquals(
+                com.example.modules.automation.AutomationRunStatus.COMPLETED,
+                reloaded.state.value.rules.first { it.id == originalOrder[1] }.lastRunStatus,
+            )
+
+            // Retry after failure
+            failPromptMatches = "3-bullet creator focus"
+            reloaded.runRule(originalOrder[1])
+            testScheduler.advanceUntilIdle()
+            assertEquals(
+                com.example.modules.automation.AutomationRunStatus.FAILED,
+                reloaded.state.value.rules.first { it.id == originalOrder[1] }.lastRunStatus,
+            )
+            failPromptMatches = null
+            reloaded.retryRule(originalOrder[1])
+            testScheduler.advanceUntilIdle()
+            assertEquals(
+                com.example.modules.automation.AutomationRunStatus.AWAITING_CONFIRMATION,
+                reloaded.state.value.rules.first { it.id == originalOrder[1] }.lastRunStatus,
+            )
+            reloaded.confirmRuleAction(confirmed = true, succeeded = true)
+
+            // Pause enabled queue mid-run -> Resume -> Finish
+            reloaded.runEnabledQueue()
+            testScheduler.advanceTimeBy(50L)
+            testScheduler.runCurrent()
+            assertTrue(reloaded.state.value.isQueueRunning)
+            assertEquals(2, reloaded.state.value.pendingQueueRuleIds.size)
+
+            reloaded.pauseActiveRun()
+            assertFalse(reloaded.state.value.isQueueRunning)
+            assertTrue(reloaded.state.value.isQueuePaused)
+            assertEquals(2, reloaded.state.value.pendingQueueRuleIds.size)
+
+            reloaded.resumeQueue()
+            testScheduler.advanceUntilIdle()
+            assertFalse(reloaded.state.value.isQueueRunning)
+            assertFalse(reloaded.state.value.isQueuePaused)
+            assertTrue(connectionManager.state.value.isReady)
+
+            reloaded.recordClipboardCopy("Rule draft")
+            assertTrue(reloaded.state.value.queueStatusNote?.contains("Copied") == true)
+        } finally {
+            tempDir.deleteRecursively()
+        }
     }
 }
 

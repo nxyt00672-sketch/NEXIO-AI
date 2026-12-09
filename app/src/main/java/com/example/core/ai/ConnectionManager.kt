@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import com.example.core.profile.UserProfileStore
 import com.example.core.security.ApiKeyStore
 import com.example.core.security.StoredKeyMetadata
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -67,6 +68,7 @@ class ConnectionManager(
     context: Context,
     private val keyStore: ApiKeyStore,
     private val provider: AiProvider = GeminiApiClient(),
+    private val userProfileStore: UserProfileStore? = null,
 ) {
     private val appContext: Context = context.applicationContext
     private val prefs: SharedPreferences =
@@ -120,22 +122,62 @@ class ConnectionManager(
     }
 
     private fun resolveSelectedModel(candidate: String?): String {
-        val trimmed = candidate?.trim().orEmpty()
         val supportedIds = provider.supportedModels.map { it.id }
-        if (trimmed.isNotEmpty() && (supportedIds.isEmpty() || trimmed in supportedIds)) {
-            return trimmed
+        val normalized = if (provider.providerId == AiProviderId.GEMINI) {
+            GeminiApiClient.normalizeModelId(candidate)
+        } else {
+            candidate?.trim()?.removePrefix("models/").orEmpty()
         }
-        return supportedIds.firstOrNull() ?: ConnectionUiState.DEFAULT_MODEL_ID
+        if (normalized.isNotEmpty() &&
+            !GeminiApiClient.isNonConversationalModel(normalized) &&
+            (supportedIds.isEmpty() || normalized in supportedIds)
+        ) {
+            return normalized
+        }
+        return supportedIds.firstOrNull { !GeminiApiClient.isNonConversationalModel(it) }
+            ?: ConnectionUiState.DEFAULT_MODEL_ID
     }
 
     private fun fallbackModelFor(unavailableModelId: String): String? {
-        val supportedIds = provider.supportedModels.map { it.id }
+        val supportedIds = provider.supportedModels
+            .map { it.id }
+            .filterNot { GeminiApiClient.isNonConversationalModel(it) }
         return supportedIds.firstOrNull { it != unavailableModelId }
             ?: when (unavailableModelId) {
                 ConnectionUiState.DEFAULT_MODEL_ID -> ConnectionUiState.FALLBACK_MODEL_ID
                 else -> ConnectionUiState.DEFAULT_MODEL_ID
             }
     }
+
+    private fun isModelUnavailableError(error: AiError): Boolean {
+        if (error !is AiError.ClientError) return false
+        if (error.statusCode == 404) return true
+        if (error.statusCode == 400) {
+            val msg = error.message
+            return msg.contains("model", ignoreCase = true) ||
+                msg.contains("multiturn", ignoreCase = true) ||
+                msg.contains("chat", ignoreCase = true) ||
+                msg.contains("not enabled", ignoreCase = true) ||
+                msg.contains("not found", ignoreCase = true) ||
+                msg.contains("not supported", ignoreCase = true) ||
+                msg.contains("modality", ignoreCase = true) ||
+                msg.contains("tts", ignoreCase = true) ||
+                msg.contains("audio", ignoreCase = true)
+        }
+        return false
+    }
+
+    private fun isHighDemandOrRateError(error: AiError): Boolean =
+        error is AiError.ServerError ||
+            error is AiError.RateLimited ||
+            (
+                error is AiError.QuotaExceeded &&
+                    error.message.contains("limit: 0", ignoreCase = true) &&
+                    error.message.contains("model", ignoreCase = true)
+                )
+
+    private fun shouldFallbackToAnotherModel(error: AiError): Boolean =
+        isModelUnavailableError(error) || isHighDemandOrRateError(error)
 
     private fun querySystemNetworkAvailable(): Boolean {
         val cm = runCatching {
@@ -286,20 +328,30 @@ class ConnectionManager(
             when (val result = provider.checkHealth(apiKey, preferredModel)) {
                 is AiHealthResult.Healthy -> {
                     val now = System.currentTimeMillis()
-                    val syncedModel = result.activeModel.ifBlank { preferredModel }
-                    if (syncedModel != _state.value.selectedModelId) {
-                        prefs.edit().putString(KEY_SELECTED_MODEL, syncedModel).apply()
+                    val supportedIds = provider.supportedModels.map { it.id }
+                    val syncedUiModel = if (result.activeModel in supportedIds) {
+                        result.activeModel
+                    } else {
+                        preferredModel
                     }
+                    if (syncedUiModel != _state.value.selectedModelId) {
+                        prefs.edit().putString(KEY_SELECTED_MODEL, syncedUiModel).apply()
+                    }
+                    val filteredRemoteModels = result.availableModels
+                        .filterNot { GeminiApiClient.isNonConversationalModel(it) }
+                    val resolvedActiveModel = result.activeModel
+                        .takeIf { it.isNotBlank() && !GeminiApiClient.isNonConversationalModel(it) }
+                        ?: syncedUiModel
                     _state.update {
                         it.copy(
                             status = ConnectionStatus.Connected(
-                                activeModel = syncedModel,
+                                activeModel = resolvedActiveModel,
                                 latencyMs = result.latencyMs,
                                 verifiedAtMillis = now,
                             ),
                             isNetworkAvailable = true,
-                            selectedModelId = syncedModel,
-                            discoveredRemoteModels = result.availableModels,
+                            selectedModelId = syncedUiModel,
+                            discoveredRemoteModels = filteredRemoteModels,
                             lastLatencyMs = result.latencyMs,
                             lastCheckedAtMillis = now,
                             successfulChecks = it.successfulChecks + 1,
@@ -354,20 +406,30 @@ class ConnectionManager(
         return when (val result = provider.checkHealth(apiKey, _state.value.selectedModelId)) {
             is AiHealthResult.Healthy -> {
                 val now = System.currentTimeMillis()
-                val syncedModel = result.activeModel.ifBlank { _state.value.selectedModelId }
-                if (syncedModel != _state.value.selectedModelId) {
-                    prefs.edit().putString(KEY_SELECTED_MODEL, syncedModel).apply()
+                val supportedIds = provider.supportedModels.map { it.id }
+                val syncedUiModel = if (result.activeModel in supportedIds) {
+                    result.activeModel
+                } else {
+                    _state.value.selectedModelId
                 }
+                if (syncedUiModel != _state.value.selectedModelId) {
+                    prefs.edit().putString(KEY_SELECTED_MODEL, syncedUiModel).apply()
+                }
+                val filteredRemoteModels = result.availableModels
+                    .filterNot { GeminiApiClient.isNonConversationalModel(it) }
+                val resolvedActiveModel = result.activeModel
+                    .takeIf { it.isNotBlank() && !GeminiApiClient.isNonConversationalModel(it) }
+                    ?: syncedUiModel
                 _state.update {
                     it.copy(
                         status = ConnectionStatus.Connected(
-                            activeModel = syncedModel,
+                            activeModel = resolvedActiveModel,
                             latencyMs = result.latencyMs,
                             verifiedAtMillis = now,
                         ),
                         isNetworkAvailable = true,
-                        selectedModelId = syncedModel,
-                        discoveredRemoteModels = result.availableModels,
+                        selectedModelId = syncedUiModel,
+                        discoveredRemoteModels = filteredRemoteModels,
                         lastLatencyMs = result.latencyMs,
                         lastCheckedAtMillis = now,
                         successfulChecks = it.successfulChecks + 1,
@@ -405,15 +467,27 @@ class ConnectionManager(
             _state.update { it.copy(status = ConnectionStatus.DegradedOrError(offlineError)) }
             return AiGenerationResult.Failure(offlineError)
         }
-        val model = _state.value.selectedModelId
-        var activeRequestModel = model
-        var result = try {
+        val storedModel = _state.value.selectedModelId
+        var activeRequestModel = if (GeminiApiClient.isNonConversationalModel(storedModel)) {
+            resolveSelectedModel(storedModel)
+        } else {
+            storedModel
+        }
+
+        val profileContext = userProfileStore?.buildSystemContextNote()
+        val effectiveSystemInstruction = when {
+            profileContext.isNullOrBlank() -> systemInstruction
+            systemInstruction.isNullOrBlank() -> profileContext
+            else -> "$systemInstruction $profileContext"
+        }
+
+        suspend fun attemptModel(targetModel: String): AiGenerationResult = try {
             provider.generateContent(
                 apiKey = apiKey,
                 request = AiGenerationRequest(
                     prompt = prompt,
-                    modelId = activeRequestModel,
-                    systemInstruction = systemInstruction,
+                    modelId = targetModel,
+                    systemInstruction = effectiveSystemInstruction,
                     history = history,
                     maxOutputTokens = maxOutputTokens,
                 ),
@@ -426,37 +500,77 @@ class ConnectionManager(
             )
         }
 
-        // Automatic fallback to a current supported default if the selected model is unavailable/retired (HTTP 404)
-        if (result is AiGenerationResult.Failure &&
-            result.error is AiError.ClientError &&
-            result.error.statusCode == 404
-        ) {
-            val fallbackModel = fallbackModelFor(activeRequestModel)
-            if (fallbackModel != null && fallbackModel != activeRequestModel) {
-                activeRequestModel = fallbackModel
-                val fallbackResult = try {
-                    provider.generateContent(
-                        apiKey = apiKey,
-                        request = AiGenerationRequest(
-                            prompt = prompt,
-                            modelId = activeRequestModel,
-                            systemInstruction = systemInstruction,
-                            history = history,
-                            maxOutputTokens = maxOutputTokens,
-                        ),
-                    )
-                } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                    throw cancelled
-                } catch (e: Exception) {
-                    AiGenerationResult.Failure(
-                        AiError.NetworkUnavailable(e.message ?: "Unexpected error during Gemini fallback request."),
-                    )
-                }
+        var result = attemptModel(activeRequestModel)
+
+        // Automatic safe fallback on non-chat/TTS model errors (400/404) or high-demand/rate spikes (503/429)
+        if (result is AiGenerationResult.Failure && shouldFallbackToAnotherModel(result.error)) {
+            val triedModels = mutableSetOf(activeRequestModel)
+            val supportedIds = provider.supportedModels
+                .map { it.id }
+                .filterNot { GeminiApiClient.isNonConversationalModel(it) }
+
+            val primaryFallback = fallbackModelFor(activeRequestModel)
+            if (primaryFallback != null && triedModels.add(primaryFallback)) {
+                activeRequestModel = primaryFallback
+                val fallbackResult = attemptModel(primaryFallback)
                 if (fallbackResult is AiGenerationResult.Success) {
-                    prefs.edit().putString(KEY_SELECTED_MODEL, activeRequestModel).apply()
-                    _state.update { it.copy(selectedModelId = activeRequestModel) }
+                    if (primaryFallback in supportedIds) {
+                        prefs.edit().putString(KEY_SELECTED_MODEL, primaryFallback).apply()
+                        _state.update { it.copy(selectedModelId = primaryFallback) }
+                    }
                 }
                 result = fallbackResult
+            }
+
+            // If still unavailable or overloaded, fall back through discovered conversational remote models
+            if (result is AiGenerationResult.Failure && shouldFallbackToAnotherModel(result.error)) {
+                var remoteCandidates = _state.value.discoveredRemoteModels
+                    .filter { it !in triedModels && !GeminiApiClient.isNonConversationalModel(it) }
+                if (remoteCandidates.isEmpty()) {
+                    val discoveredHealth = runCatching {
+                        provider.checkHealth(apiKey, activeRequestModel)
+                    }.getOrNull()
+                    if (discoveredHealth is AiHealthResult.Healthy) {
+                        val safeRemoteModels = discoveredHealth.availableModels
+                            .filterNot { GeminiApiClient.isNonConversationalModel(it) }
+                        _state.update { it.copy(discoveredRemoteModels = safeRemoteModels) }
+                        remoteCandidates = safeRemoteModels.filter { it !in triedModels }
+                    }
+                }
+
+                for (remoteCandidate in remoteCandidates.take(3)) {
+                    if (!triedModels.add(remoteCandidate)) continue
+                    val remoteResult = attemptModel(remoteCandidate)
+                    result = remoteResult
+                    if (remoteResult is AiGenerationResult.Success) {
+                        if (remoteCandidate in supportedIds) {
+                            prefs.edit().putString(KEY_SELECTED_MODEL, remoteCandidate).apply()
+                            _state.update { it.copy(selectedModelId = remoteCandidate) }
+                        }
+                        break
+                    }
+                    if (remoteResult is AiGenerationResult.Failure && !shouldFallbackToAnotherModel(remoteResult.error)) {
+                        break
+                    }
+                }
+            }
+
+            // Last-resort pass through any remaining supported conversational models
+            if (result is AiGenerationResult.Failure && shouldFallbackToAnotherModel(result.error)) {
+                val remainingSupported = supportedIds.filter { it !in triedModels }.take(2)
+                for (candidate in remainingSupported) {
+                    if (!triedModels.add(candidate)) continue
+                    val candidateResult = attemptModel(candidate)
+                    result = candidateResult
+                    if (candidateResult is AiGenerationResult.Success) {
+                        prefs.edit().putString(KEY_SELECTED_MODEL, candidate).apply()
+                        _state.update { it.copy(selectedModelId = candidate) }
+                        break
+                    }
+                    if (candidateResult is AiGenerationResult.Failure && !shouldFallbackToAnotherModel(candidateResult.error)) {
+                        break
+                    }
+                }
             }
         }
 

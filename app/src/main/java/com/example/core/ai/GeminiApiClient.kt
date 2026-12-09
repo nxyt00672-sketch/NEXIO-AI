@@ -76,7 +76,8 @@ class GeminiApiClient(
             return AiHealthResult.Failure(AiError.MissingApiKey())
         }
 
-        val url = "${baseUrl.trimEnd('/')}/v1beta/models?pageSize=20"
+        val normalizedPreferred = normalizeModelId(preferredModelId)
+        val url = "${baseUrl.trimEnd('/')}/v1beta/models?pageSize=50"
         val request = Request.Builder()
             .url(url)
             .get()
@@ -90,7 +91,7 @@ class GeminiApiClient(
                 val latency = (System.currentTimeMillis() - startTime).coerceAtLeast(1L)
                 parseModelsHealthResponse(
                     body = result.body,
-                    preferredModelId = preferredModelId,
+                    preferredModelId = normalizedPreferred,
                     latencyMs = latency,
                 )
             }
@@ -139,8 +140,14 @@ class GeminiApiClient(
             )
         }
 
+        val rawModel = request.modelId.trim().removePrefix("models/")
+        val normalizedModelId = if (rawModel.isBlank() || isNonConversationalModel(rawModel)) {
+            DEFAULT_MODEL_ID
+        } else {
+            rawModel
+        }
         val payloadJson = mapAdapter.toJson(payloadMap)
-        val url = "${baseUrl.trimEnd('/')}/v1beta/models/${request.modelId}:generateContent"
+        val url = "${baseUrl.trimEnd('/')}/v1beta/models/$normalizedModelId:generateContent"
         val httpRequest = Request.Builder()
             .url(url)
             .post(payloadJson.toRequestBody(JSON_MEDIA_TYPE))
@@ -152,7 +159,7 @@ class GeminiApiClient(
         return when (val result = executeWithRetry(httpRequest)) {
             is HttpOutcome.Success -> {
                 val latency = (System.currentTimeMillis() - startTime).coerceAtLeast(1L)
-                parseGenerateResponse(result.body, request.modelId, latency)
+                parseGenerateResponse(result.body, normalizedModelId, latency)
             }
             is HttpOutcome.Failure -> AiGenerationResult.Failure(result.error)
         }
@@ -232,25 +239,33 @@ class GeminiApiClient(
             val modelsList = root["models"] as? List<Map<String, Any?>> ?: emptyList()
             val discovered = modelsList.mapNotNull { item ->
                 val rawName = item["name"] as? String ?: return@mapNotNull null
-                if (rawName.startsWith("models/")) {
-                    val shortName = rawName.removePrefix("models/")
-                    if (shortName.contains("gemini", ignoreCase = true)) shortName else null
-                } else {
-                    null
-                }
+                if (!rawName.startsWith("models/")) return@mapNotNull null
+                val shortName = rawName.removePrefix("models/").trim()
+                if (!shortName.contains("gemini", ignoreCase = true)) return@mapNotNull null
+
+                val methods = item["supportedGenerationMethods"] as? List<*>
+                val supportsGenerate = methods == null || methods.any { it == "generateContent" }
+                if (supportsGenerate && !isNonConversationalModel(shortName)) shortName else null
             }
             val preferredSupportedIds = supportedModels.map { it.id }
+            val prioritizedDiscovered = discovered.sortedWith(
+                compareByDescending<String> { preferredSupportedIds.contains(it) }
+                    .thenByDescending { it.contains("flash", ignoreCase = true) && !it.contains("lite", ignoreCase = true) }
+                    .thenByDescending { it.contains("flash", ignoreCase = true) }
+                    .thenBy { it.contains("preview", ignoreCase = true) || it.contains("exp", ignoreCase = true) },
+            )
             val resolvedModel = when {
-                discovered.contains(preferredModelId) -> preferredModelId
-                discovered.isNotEmpty() ->
-                    preferredSupportedIds.firstOrNull { discovered.contains(it) } ?: discovered.first()
+                prioritizedDiscovered.contains(preferredModelId) -> preferredModelId
+                prioritizedDiscovered.isNotEmpty() ->
+                    preferredSupportedIds.firstOrNull { prioritizedDiscovered.contains(it) }
+                        ?: prioritizedDiscovered.first()
                 preferredSupportedIds.contains(preferredModelId) -> preferredModelId
                 else -> DEFAULT_MODEL_ID
             }
             AiHealthResult.Healthy(
                 providerId = providerId,
                 activeModel = resolvedModel,
-                availableModels = discovered,
+                availableModels = prioritizedDiscovered,
                 latencyMs = latencyMs,
             )
         } catch (e: Exception) {
@@ -360,5 +375,53 @@ class GeminiApiClient(
         const val DEFAULT_MODEL_ID = "gemini-4-hydrogen"
         private const val HEADER_API_KEY = "x-goog-api-key"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        private val CURRENT_SUPPORTED_IDS = listOf(
+            "gemini-4-hydrogen",
+            "gemini-3.8-flash",
+            "gemini-3.5-flash-lite",
+            "gemini-4-neon",
+        )
+
+        /**
+         * Returns true for specialized non-chat / TTS / audio-only / media / utility models
+         * (such as `gemini-2.5-flash-preview-tts`, `native-audio`, `embedding`, `imagen`, `veo`)
+         * that must never be used for standard multiturn text or multimodal chat.
+         */
+        fun isNonConversationalModel(modelId: String?): Boolean {
+            val lower = modelId?.trim()?.removePrefix("models/")?.lowercase().orEmpty()
+            if (lower.isEmpty()) return true
+            return lower.contains("tts") ||
+                lower.contains("audio") ||
+                lower.contains("speech") ||
+                lower.contains("live") ||
+                lower.contains("embedding") ||
+                lower.contains("aqa") ||
+                lower.contains("imagen") ||
+                lower.contains("veo") ||
+                lower.contains("robotics") ||
+                lower.contains("computer-use") ||
+                lower.contains("dialog")
+        }
+
+        /**
+         * Normalizes model strings (stripping `models/` prefix, rejecting TTS/audio models,
+         * and upgrading legacy 1.x / 2.x IDs) to a supported current conversational Gemini model ID.
+         */
+        fun normalizeModelId(rawModelId: String?): String {
+            val cleaned = rawModelId?.trim()?.removePrefix("models/").orEmpty()
+            if (cleaned.isEmpty()) return DEFAULT_MODEL_ID
+            if (cleaned in CURRENT_SUPPORTED_IDS) return cleaned
+            if (isNonConversationalModel(cleaned)) return DEFAULT_MODEL_ID
+
+            val lower = cleaned.lowercase()
+            return when {
+                lower.startsWith("gemini-2.") || lower.startsWith("gemini-1.") || lower == "gemini-pro" ->
+                    DEFAULT_MODEL_ID
+                lower.contains("lite") -> "gemini-3.5-flash-lite"
+                lower.contains("neon") || lower.contains("pro") -> "gemini-4-neon"
+                lower.contains("flash") -> "gemini-3.8-flash"
+                else -> DEFAULT_MODEL_ID
+            }
+        }
     }
 }

@@ -21,6 +21,9 @@ class NexioApplication : Application() {
     lateinit var apiKeyStore: ApiKeyStore
         private set
 
+    lateinit var userProfileStore: com.example.core.profile.UserProfileStore
+        private set
+
     lateinit var connectionManager: ConnectionManager
         private set
 
@@ -42,30 +45,66 @@ class NexioApplication : Application() {
     lateinit var automationModule: AutomationModule
         private set
 
+    lateinit var automationQueueStore: com.example.modules.automation.AutomationQueueStore
+        private set
+
+    lateinit var youTubeAutomationModule: com.example.modules.automation.YouTubeAutomationModule
+        private set
+
+    lateinit var automationRulesEngine: com.example.modules.automation.AutomationRulesEngine
+        private set
+
     lateinit var taskAgentModule: TaskAgentModule
+        private set
+
+    lateinit var audioFilterEngine: com.example.modules.voice.AudioFilterEngine
         private set
 
     override fun onCreate() {
         super.onCreate()
         themeController = ThemeController(this)
+        userProfileStore = com.example.core.profile.UserProfileStore.create(this)
         apiKeyStore = AndroidKeystoreApiKeyStore(this)
         connectionManager = ConnectionManager(
             context = this,
             keyStore = apiKeyStore,
             provider = GeminiApiClient(),
+            userProfileStore = userProfileStore,
         )
         entitlementManager = EntitlementManager(this)
 
-        chatModule = ChatModule(connectionManager)
+        audioFilterEngine = com.example.modules.voice.AudioFilterEngine()
         characterModule = CharacterModule()
-        ownerVoiceModule = OwnerVoiceModule(context = this)
+        ownerVoiceModule = OwnerVoiceModule(
+            context = this,
+            audioFilterEngine = audioFilterEngine,
+        )
         voiceModule = VoiceModule(
             context = this,
             connectionManager = connectionManager,
             characterModule = characterModule,
             ownerVoiceModule = ownerVoiceModule,
+            audioFilterEngine = audioFilterEngine,
+        )
+        chatModule = ChatModule(
+            connectionManager = connectionManager,
+            onAssistantReply = { msgId, replyText ->
+                if (voiceModule.state.value.chatAutoSpeakEnabled) {
+                    voiceModule.speakChatMessage(msgId, replyText)
+                }
+            },
         )
         automationModule = AutomationModule(connectionManager)
+        automationQueueStore = com.example.modules.automation.AutomationQueueStore.create(this)
+        youTubeAutomationModule = com.example.modules.automation.YouTubeAutomationModule(
+            connectionManager = connectionManager,
+            queueStore = automationQueueStore,
+        )
+        automationRulesEngine = com.example.modules.automation.AutomationRulesEngine(
+            connectionManager = connectionManager,
+            queueStore = automationQueueStore,
+            youTubeModule = youTubeAutomationModule,
+        )
         taskAgentModule = TaskAgentModule(connectionManager)
     }
 
@@ -78,6 +117,15 @@ class NexioApplication : Application() {
         }
         if (::characterModule.isInitialized) {
             characterModule.onAppBackgrounded()
+        }
+        if (::audioFilterEngine.isInitialized) {
+            audioFilterEngine.resetSessionBuffers()
+        }
+        if (::youTubeAutomationModule.isInitialized) {
+            youTubeAutomationModule.onAppBackgrounded()
+        }
+        if (::automationRulesEngine.isInitialized) {
+            automationRulesEngine.onAppBackgrounded()
         }
     }
 }

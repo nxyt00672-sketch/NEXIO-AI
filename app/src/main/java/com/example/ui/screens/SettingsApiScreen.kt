@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -16,9 +17,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Badge
+import androidx.compose.material.icons.rounded.Cake
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Key
@@ -54,6 +58,7 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -65,10 +70,14 @@ import com.example.core.architecture.NexioRolloutPlan
 import com.example.core.architecture.RolloutPhase
 import com.example.core.entitlement.EntitlementState
 import com.example.core.entitlement.FeatureGate
+import com.example.core.permissions.NexioPermissionType
+import com.example.core.profile.UserProfileState
 import com.example.ui.components.ConnectionStatusPill
 import com.example.ui.components.EntitlementBadge
 import com.example.ui.components.NexioGlassCard
 import com.example.ui.components.NexioSectionHeader
+import com.example.ui.components.PermissionItemCard
+import com.example.ui.components.rememberNexioPermissionCoordinator
 import com.example.ui.theme.LocalNexioColors
 import com.example.ui.theme.ThemeMode
 import java.text.SimpleDateFormat
@@ -81,6 +90,7 @@ fun SettingsApiScreen(
     connectionState: ConnectionUiState,
     entitlementState: EntitlementState,
     themeMode: ThemeMode,
+    userProfileState: UserProfileState = UserProfileState(),
     onSaveAndTestKey: (String) -> Unit,
     onTestConnection: () -> Unit,
     onClearKey: () -> Unit,
@@ -88,12 +98,27 @@ fun SettingsApiScreen(
     onSelectThemeMode: (ThemeMode) -> Unit,
     onReplayIntro: () -> Unit,
     onToggleProPreview: (Boolean) -> Unit,
+    onSaveUserProfile: (preferredName: String, ageInput: String?) -> Unit = { _, _ -> },
+    onSyncMicPermission: (Boolean) -> Unit = {},
+    onSyncAccessibilityPermission: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val nexioColors = LocalNexioColors.current
     val focusManager = LocalFocusManager.current
     var apiKeyInput by rememberSaveable { mutableStateOf("") }
     var showKeyText by rememberSaveable { mutableStateOf(false) }
+    var profileNameInput by rememberSaveable(userProfileState.preferredName) {
+        mutableStateOf(userProfileState.preferredName)
+    }
+    var profileAgeInput by rememberSaveable(userProfileState.age) {
+        mutableStateOf(userProfileState.age?.toString().orEmpty())
+    }
+    var profileSavedFeedback by remember { mutableStateOf(false) }
+
+    val permissionCoordinator = rememberNexioPermissionCoordinator(
+        onSyncMicPermission = onSyncMicPermission,
+        onSyncAccessibilityPermission = onSyncAccessibilityPermission,
+    )
 
     val isChecking = connectionState.status is ConnectionStatus.Checking
 
@@ -172,6 +197,24 @@ fun SettingsApiScreen(
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
+                            }
+                        }
+
+                        if (connectionState.status is ConnectionStatus.DegradedOrError &&
+                            connectionState.hasKeyStored
+                        ) {
+                            OutlinedButton(
+                                onClick = onTestConnection,
+                                enabled = !isChecking,
+                                modifier = Modifier.testTag("settings_retry_test_button"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Refresh,
+                                    contentDescription = "Retry Gemini connection test",
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(modifier = Modifier.size(6.dp))
+                                Text("Retry Test")
                             }
                         }
                     }
@@ -407,6 +450,117 @@ fun SettingsApiScreen(
                             )
                             Spacer(modifier = Modifier.size(8.dp))
                             Text("Replay Brand Intro")
+                        }
+                    }
+                }
+            }
+
+            // 4b. Re-accessible Device Permissions (Microphone, Notifications, Accessibility, Overlay)
+            item {
+                NexioSectionHeader(
+                    title = "Permissions",
+                    subtitle = "${permissionCoordinator.snapshot.grantedCount}/${NexioPermissionType.entries.size} enabled · Grant or manage anytime",
+                )
+            }
+
+            permissionCoordinator.feedbackNote?.let { note ->
+                item {
+                    Text(
+                        text = note,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+            }
+
+            items(NexioPermissionType.entries) { permissionType ->
+                PermissionItemCard(
+                    type = permissionType,
+                    granted = permissionCoordinator.snapshot.isGranted(permissionType),
+                    onAllowClick = { permissionCoordinator.request(permissionType) },
+                )
+            }
+
+            // 4c. On-Device Personal Profile (Name & Age used in NEXIO system context)
+            item {
+                NexioSectionHeader(
+                    title = "Your Profile",
+                    subtitle = "Saved locally on-device · Used in NEXIO replies",
+                )
+            }
+
+            item {
+                NexioGlassCard {
+                    Column(
+                        modifier = Modifier.padding(18.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        OutlinedTextField(
+                            value = profileNameInput,
+                            onValueChange = {
+                                if (it.length <= 40) {
+                                    profileNameInput = it
+                                    profileSavedFeedback = false
+                                }
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("settings_profile_name_input"),
+                            label = { Text("Preferred Name") },
+                            placeholder = { Text("e.g. Boss or Saif Raja") },
+                            singleLine = true,
+                            leadingIcon = {
+                                Icon(imageVector = Icons.Rounded.Badge, contentDescription = null)
+                            },
+                            keyboardOptions = KeyboardOptions(
+                                capitalization = KeyboardCapitalization.Words,
+                                imeAction = ImeAction.Next,
+                            ),
+                        )
+
+                        OutlinedTextField(
+                            value = profileAgeInput,
+                            onValueChange = { raw ->
+                                profileAgeInput = raw.filter { it.isDigit() }.take(3)
+                                profileSavedFeedback = false
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("settings_profile_age_input"),
+                            label = { Text("Age (optional)") },
+                            placeholder = { Text("e.g. 24") },
+                            singleLine = true,
+                            leadingIcon = {
+                                Icon(imageVector = Icons.Rounded.Cake, contentDescription = null)
+                            },
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Number,
+                                imeAction = ImeAction.Done,
+                            ),
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = if (profileSavedFeedback) "Saved locally." else "Never uploaded.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (profileSavedFeedback) nexioColors.success else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Button(
+                                onClick = {
+                                    focusManager.clearFocus()
+                                    onSaveUserProfile(profileNameInput, profileAgeInput)
+                                    profileSavedFeedback = true
+                                },
+                                modifier = Modifier
+                                    .defaultMinSize(minHeight = 48.dp)
+                                    .testTag("settings_save_profile_button"),
+                            ) {
+                                Text("Save Profile")
+                            }
                         }
                     }
                 }

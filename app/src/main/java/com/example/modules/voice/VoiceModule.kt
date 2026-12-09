@@ -73,13 +73,17 @@ data class VoiceUiState(
     val isRecognizerAvailable: Boolean = true,
     val hasMicPermission: Boolean = false,
     val ttsReady: Boolean = false,
+    val selectedVoiceName: String? = null,
     val autoSpeakReplies: Boolean = true,
+    val chatAutoSpeakEnabled: Boolean = false,
+    val activeChatMessageIdSpeaking: String? = null,
     val wakeWordEnabled: Boolean = false,
     val wakeWordNote: String = "Always-on \"Hello NEXIO\" requires an on-device keyword model and mic service.",
     val selectedLanguage: VoiceLanguage = VoiceLanguage.HINGLISH,
     val partialTranscript: String = "",
     val lastTranscript: String = "",
     val lastReply: String = "",
+    val audioFilter: AudioFilterState = AudioFilterState(),
     val statusNote: String = "Tap Start Live or Start Listening",
     val moduleError: String? = null,
 )
@@ -100,6 +104,7 @@ class VoiceModule(
     private val enablePlatformSpeechApis: Boolean = true,
     private val reconnectBaseDelayMs: Long = 400L,
     private val ownerVoiceModule: OwnerVoiceModule? = null,
+    val audioFilterEngine: AudioFilterEngine = AudioFilterEngine(),
 ) {
     private val appContext = context.applicationContext
 
@@ -132,11 +137,22 @@ class VoiceModule(
             } else {
                 false
             },
+            audioFilter = audioFilterEngine.state.value,
         ),
     )
     val state: StateFlow<VoiceUiState> = _state.asStateFlow()
 
+    init {
+        scope.launch {
+            audioFilterEngine.state.collect { filterState ->
+                _state.update { it.copy(audioFilter = filterState) }
+            }
+        }
+    }
+
     private var ttsInitialized = false
+    private var pendingSpeakClean: String? = null
+    private var pendingSpeakChatId: String? = null
 
     private fun ensureTtsInitialized() {
         if (!enablePlatformSpeechApis || ttsInitialized) return
@@ -166,6 +182,12 @@ class VoiceModule(
                             }
                         }
 
+                        override fun onError(utteranceId: String?, errorCode: Int) {
+                            scope.launch {
+                                handleSpeechPlaybackFinished(completedCleanly = false)
+                            }
+                        }
+
                         @Deprecated("Deprecated in Java")
                         override fun onError(utteranceId: String?) {
                             scope.launch {
@@ -177,12 +199,27 @@ class VoiceModule(
                     runCatching { tts?.shutdown() }
                     tts = null
                     ttsInitialized = false
+                    pendingSpeakClean = null
+                    pendingSpeakChatId = null
                 }
                 _state.update { it.copy(ttsReady = ready) }
+                if (ready) {
+                    val queuedText = pendingSpeakClean
+                    val queuedId = pendingSpeakChatId
+                    pendingSpeakClean = null
+                    pendingSpeakChatId = null
+                    if (!queuedText.isNullOrBlank()) {
+                        scope.launch {
+                            speakTextInternal(clean = queuedText, fromChatMessageId = queuedId)
+                        }
+                    }
+                }
             }
         }.onFailure {
             tts = null
             ttsInitialized = false
+            pendingSpeakClean = null
+            pendingSpeakChatId = null
         }
     }
 
@@ -198,6 +235,7 @@ class VoiceModule(
             _state.update {
                 it.copy(
                     isSpeaking = false,
+                    activeChatMessageIdSpeaking = null,
                     sessionPhase = LiveSessionPhase.LISTENING,
                     statusNote = if (completedCleanly) "Listening for next turn..." else "Voice playback finished. Listening...",
                 )
@@ -209,6 +247,7 @@ class VoiceModule(
             _state.update {
                 it.copy(
                     isSpeaking = false,
+                    activeChatMessageIdSpeaking = null,
                     sessionPhase = LiveSessionPhase.IDLE,
                     statusNote = if (completedCleanly) "Ready" else "Voice playback finished",
                 )
@@ -272,10 +311,15 @@ class VoiceModule(
         rearmListeningJob?.cancel()
         rearmListeningJob = null
 
+        pendingSpeakClean = null
+        pendingSpeakChatId = null
         if (enablePlatformSpeechApis) {
             runCatching { speechRecognizer?.cancel() }
+            runCatching { speechRecognizer?.destroy() }
+            speechRecognizer = null
             runCatching { tts?.stop() }
         }
+        audioFilterEngine.resetSessionBuffers()
         characterModule.stopLipSyncAnimation()
 
         val hadLiveOrActive = _state.value.liveSessionActive ||
@@ -290,6 +334,7 @@ class VoiceModule(
                 isListening = false,
                 isThinking = false,
                 isSpeaking = false,
+                activeChatMessageIdSpeaking = null,
                 reconnectAttempt = 0,
                 partialTranscript = "",
                 statusNote = if (hadLiveOrActive) {
@@ -298,6 +343,43 @@ class VoiceModule(
                     current.statusNote
                 },
             )
+        }
+    }
+
+    fun setAudioFilterEnabled(enabled: Boolean) {
+        audioFilterEngine.setEnabled(enabled)
+        _state.update {
+            it.copy(
+                statusNote = if (enabled) {
+                    "10 ms noise & clarity filter enabled."
+                } else {
+                    "10 ms audio filter bypassed."
+                },
+            )
+        }
+    }
+
+    fun setNoiseFilterMode(mode: NoiseFilterMode) {
+        audioFilterEngine.setMode(mode)
+        _state.update {
+            it.copy(
+                statusNote = if (mode == NoiseFilterMode.OFF) {
+                    "10 ms audio filter bypassed."
+                } else {
+                    "Audio filter set to ${mode.label} (10 ms frames)."
+                },
+            )
+        }
+    }
+
+    fun clearAudioFilterError() {
+        audioFilterEngine.clearError()
+    }
+
+    fun setChatAutoSpeakEnabled(enabled: Boolean) {
+        _state.update { it.copy(chatAutoSpeakEnabled = enabled) }
+        if (!enabled && _state.value.activeChatMessageIdSpeaking != null) {
+            stopSpeaking()
         }
     }
 
@@ -456,6 +538,7 @@ class VoiceModule(
         if (enablePlatformSpeechApis) {
             runCatching { speechRecognizer?.cancel() }
         }
+        audioFilterEngine.resetSessionBuffers()
         stopSpeakingInternal(resetPhase = false)
         characterModule.setExpression(CharacterExpression.FRIENDLY)
 
@@ -466,6 +549,7 @@ class VoiceModule(
                 isListening = false,
                 isThinking = false,
                 isSpeaking = false,
+                activeChatMessageIdSpeaking = null,
                 reconnectAttempt = 0,
                 partialTranscript = "",
                 statusNote = "Live conversation ended",
@@ -554,6 +638,7 @@ class VoiceModule(
         if (enablePlatformSpeechApis) {
             runCatching { speechRecognizer?.stopListening() }
         }
+        audioFilterEngine.resetSessionBuffers()
         val activeLive = _state.value.liveSessionActive
         _state.update {
             it.copy(
@@ -565,9 +650,11 @@ class VoiceModule(
         characterModule.setExpression(if (activeLive) CharacterExpression.LISTENING else CharacterExpression.FRIENDLY)
     }
 
-    fun evaluateVoiceFrame(samples: ShortArray): Boolean =
-        runCatching { ownerVoiceModule?.evaluateFrame(samples)?.passed ?: true }
+    fun evaluateVoiceFrame(samples: ShortArray): Boolean {
+        val cleanedSamples = audioFilterEngine.processBuffer(samples, OwnerVoiceModule.SAMPLE_RATE_HZ)
+        return runCatching { ownerVoiceModule?.evaluateFrame(cleanedSamples)?.passed ?: true }
             .getOrDefault(true)
+    }
 
     fun submitVoicePrompt(transcript: String, fromVoiceInput: Boolean = false) {
         val cleaned = transcript.trim()
@@ -619,7 +706,8 @@ class VoiceModule(
             try {
                 val lang = _state.value.selectedLanguage
                 val sysPrompt =
-                    "You are NEXIO, a warm live voice assistant. Keep responses concise (2-4 spoken sentences) and natural for ${lang.label}."
+                    "You are NEXIO, a warm, natural female voice companion inside NEXIO AI. " +
+                        "Speak gently and naturally like a helpful human friend in 2-3 concise sentences, using smooth conversational pacing and zero markdown symbols or bullet lists, matching ${lang.label}."
 
                 var result = connectionManager.generateContent(
                     prompt = cleaned,
@@ -808,13 +896,42 @@ class VoiceModule(
         else -> "Unable to establish Gemini connection."
     }
 
-    fun speakText(text: String) {
-        val clean = text.trim()
+    fun speakChatMessage(messageId: String, text: String) {
+        val clean = NexioVoiceTtsHelper.prepareTextForNaturalSpeech(text)
         if (clean.isEmpty()) return
+        if (_state.value.isSpeaking && _state.value.activeChatMessageIdSpeaking == messageId) {
+            stopSpeaking()
+            return
+        }
+        _state.update { it.copy(activeChatMessageIdSpeaking = messageId) }
+        speakTextInternal(clean = clean, fromChatMessageId = messageId)
+    }
+
+    fun speakText(text: String) {
+        val clean = NexioVoiceTtsHelper.prepareTextForNaturalSpeech(text)
+        if (clean.isEmpty()) return
+        _state.update { it.copy(activeChatMessageIdSpeaking = null) }
+        speakTextInternal(clean = clean, fromChatMessageId = null)
+    }
+
+    private fun speakTextInternal(clean: String, fromChatMessageId: String?) {
+        if (enablePlatformSpeechApis && !_state.value.ttsReady) {
+            pendingSpeakClean = clean
+            pendingSpeakChatId = fromChatMessageId
+            ensureTtsInitialized()
+            _state.update {
+                it.copy(
+                    isSpeaking = true,
+                    activeChatMessageIdSpeaking = fromChatMessageId,
+                    statusNote = "Preparing NEXIO voice...",
+                )
+            }
+            return
+        }
         ensureTtsInitialized()
         if (!enablePlatformSpeechApis || !_state.value.ttsReady || tts == null) {
-            // Pulse character lip-sync cleanly when TTS isn't initialized yet or in headless tests,
-            // and keep live session phase transitions consistent without blocking on audio hardware.
+            // Pulse character lip-sync cleanly in headless tests or when TTS is disabled,
+            // keeping live session phase transitions consistent without blocking on audio hardware.
             val returnExpr = if (_state.value.liveSessionActive) {
                 CharacterExpression.LISTENING
             } else {
@@ -824,16 +941,30 @@ class VoiceModule(
             _state.update {
                 it.copy(
                     isSpeaking = false,
+                    activeChatMessageIdSpeaking = null,
                     sessionPhase = if (it.liveSessionActive) LiveSessionPhase.LISTENING else LiveSessionPhase.IDLE,
                 )
             }
             return
         }
-        val utteranceId = UUID.randomUUID().toString()
+        applyTtsLocale(_state.value.selectedLanguage)
+        val utteranceId = if (fromChatMessageId != null) {
+            "chat:$fromChatMessageId"
+        } else {
+            UUID.randomUUID().toString()
+        }
         val speakStatus = runCatching {
             tts?.speak(clean, TextToSpeech.QUEUE_FLUSH, null, utteranceId) ?: TextToSpeech.ERROR
         }.getOrDefault(TextToSpeech.ERROR)
-        if (speakStatus != TextToSpeech.SUCCESS) {
+        if (speakStatus == TextToSpeech.SUCCESS) {
+            _state.update {
+                it.copy(
+                    isSpeaking = true,
+                    activeChatMessageIdSpeaking = fromChatMessageId,
+                    sessionPhase = if (it.liveSessionActive) LiveSessionPhase.SPEAKING else it.sessionPhase,
+                )
+            }
+        } else {
             handleSpeechPlaybackFinished(completedCleanly = false)
         }
     }
@@ -843,6 +974,8 @@ class VoiceModule(
     }
 
     private fun stopSpeakingInternal(resetPhase: Boolean) {
+        pendingSpeakClean = null
+        pendingSpeakChatId = null
         if (enablePlatformSpeechApis) {
             runCatching { tts?.stop() }
         }
@@ -858,7 +991,11 @@ class VoiceModule(
             } else {
                 current.sessionPhase
             }
-            current.copy(isSpeaking = false, sessionPhase = nextPhase)
+            current.copy(
+                isSpeaking = false,
+                activeChatMessageIdSpeaking = null,
+                sessionPhase = nextPhase,
+            )
         }
     }
 
@@ -869,7 +1006,10 @@ class VoiceModule(
     private fun applyTtsLocale(language: VoiceLanguage) {
         if (!enablePlatformSpeechApis) return
         val locale = Locale.forLanguageTag(language.bcp47Tag)
-        runCatching { tts?.language = locale }
+        val selectedVoice = NexioVoiceTtsHelper.applyNaturalFemaleProfile(tts, locale)
+        if (!selectedVoice.isNullOrBlank()) {
+            _state.update { it.copy(selectedVoiceName = selectedVoice) }
+        }
     }
 
     private fun createRecognitionListener(): RecognitionListener = object : RecognitionListener {
@@ -960,6 +1100,7 @@ class VoiceModule(
         speechRecognizer = null
         tts = null
         ttsInitialized = false
+        audioFilterEngine.resetSessionBuffers()
         characterModule.stopLipSyncAnimation()
         _state.update {
             it.copy(
@@ -967,6 +1108,7 @@ class VoiceModule(
                 isListening = false,
                 isThinking = false,
                 isSpeaking = false,
+                activeChatMessageIdSpeaking = null,
                 liveSessionActive = false,
                 sessionPhase = LiveSessionPhase.IDLE,
                 partialTranscript = "",

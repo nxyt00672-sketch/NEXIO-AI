@@ -6,8 +6,14 @@ import com.example.core.ai.ConnectionManager
 import com.example.core.ai.ConnectionUiState
 import com.example.core.entitlement.EntitlementManager
 import com.example.core.entitlement.EntitlementState
+import com.example.core.profile.UserProfileState
+import com.example.core.profile.UserProfileStore
 import com.example.modules.automation.AutomationModule
+import com.example.modules.automation.AutomationRulesEngine
+import com.example.modules.automation.AutomationRulesUiState
 import com.example.modules.automation.AutomationUiState
+import com.example.modules.automation.YouTubeAutomationModule
+import com.example.modules.automation.YouTubeAutomationUiState
 import com.example.modules.character.CharacterModule
 import com.example.modules.character.CharacterState
 import com.example.modules.chat.ChatModule
@@ -27,6 +33,7 @@ import kotlinx.coroutines.flow.asStateFlow
 
 class MainViewModel(
     private val themeController: ThemeController,
+    private val userProfileStore: UserProfileStore,
     private val connectionManager: ConnectionManager,
     private val entitlementManager: EntitlementManager,
     val chatModule: ChatModule,
@@ -34,10 +41,13 @@ class MainViewModel(
     val ownerVoiceModule: OwnerVoiceModule,
     val characterModule: CharacterModule,
     val automationModule: AutomationModule,
+    val youTubeAutomationModule: YouTubeAutomationModule,
+    val automationRulesEngine: AutomationRulesEngine,
     val taskAgentModule: TaskAgentModule,
 ) : ViewModel() {
 
     val themeState: StateFlow<ThemeState> = themeController.state
+    val userProfileState: StateFlow<UserProfileState> = userProfileStore.state
     val connectionState: StateFlow<ConnectionUiState> = connectionManager.state
     val entitlementState: StateFlow<EntitlementState> = entitlementManager.state
     val chatState: StateFlow<ChatUiState> = chatModule.state
@@ -45,6 +55,8 @@ class MainViewModel(
     val ownerVoiceState: StateFlow<OwnerVoiceState> = ownerVoiceModule.state
     val characterState: StateFlow<CharacterState> = characterModule.state
     val automationState: StateFlow<AutomationUiState> = automationModule.state
+    val youTubeAutomationState: StateFlow<YouTubeAutomationUiState> = youTubeAutomationModule.state
+    val automationRulesState: StateFlow<AutomationRulesUiState> = automationRulesEngine.state
     val taskAgentState: StateFlow<TaskAgentUiState> = taskAgentModule.state
 
     private val _showBrandIntro = MutableStateFlow(true)
@@ -56,6 +68,22 @@ class MainViewModel(
 
     fun replayBrandIntro() {
         _showBrandIntro.value = true
+    }
+
+    fun saveUserProfile(
+        preferredName: String,
+        ageInput: String?,
+        markOnboardingCompleted: Boolean = false,
+    ) {
+        userProfileStore.saveProfileAsync(
+            preferredName = preferredName,
+            ageInput = ageInput,
+            markOnboardingCompleted = markOnboardingCompleted,
+        )
+    }
+
+    fun completeOnboarding() {
+        userProfileStore.completeOnboardingAsync()
     }
 
     fun setThemeMode(mode: ThemeMode) = themeController.setThemeMode(mode)
@@ -70,6 +98,7 @@ class MainViewModel(
 
     class Factory(
         private val themeController: ThemeController,
+        private val userProfileStore: UserProfileStore,
         private val connectionManager: ConnectionManager,
         private val entitlementManager: EntitlementManager,
         private val chatModule: ChatModule,
@@ -77,12 +106,15 @@ class MainViewModel(
         private val ownerVoiceModule: OwnerVoiceModule,
         private val characterModule: CharacterModule,
         private val automationModule: AutomationModule,
+        private val youTubeAutomationModule: YouTubeAutomationModule,
+        private val automationRulesEngine: AutomationRulesEngine,
         private val taskAgentModule: TaskAgentModule,
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
             return MainViewModel(
                 themeController = themeController,
+                userProfileStore = userProfileStore,
                 connectionManager = connectionManager,
                 entitlementManager = entitlementManager,
                 chatModule = chatModule,
@@ -90,6 +122,8 @@ class MainViewModel(
                 ownerVoiceModule = ownerVoiceModule,
                 characterModule = characterModule,
                 automationModule = automationModule,
+                youTubeAutomationModule = youTubeAutomationModule,
+                automationRulesEngine = automationRulesEngine,
                 taskAgentModule = taskAgentModule,
             ) as T
         }

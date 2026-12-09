@@ -84,6 +84,7 @@ import com.example.modules.ownervoice.OwnerEnrollmentStatus
 import com.example.modules.ownervoice.OwnerGateDecision
 import com.example.modules.ownervoice.OwnerVoiceState
 import com.example.modules.voice.LiveSessionPhase
+import com.example.modules.voice.NoiseFilterMode
 import com.example.modules.voice.VoiceLanguage
 import com.example.modules.voice.VoiceUiState
 import com.example.ui.components.ConnectionStatusPill
@@ -133,6 +134,9 @@ fun VoiceAssistantScreen(
     onClearCharacterError: () -> Unit,
     onRetryConnection: () -> Unit,
     onOpenSettingsApi: () -> Unit,
+    onSetAudioFilterEnabled: (Boolean) -> Unit = {},
+    onSelectNoiseFilterMode: (NoiseFilterMode) -> Unit = {},
+    onClearAudioFilterError: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val nexioColors = LocalNexioColors.current
@@ -512,10 +516,18 @@ fun VoiceAssistantScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Text(
-                                    text = "Auto-Speak Replies",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Natural Female Voice",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                    )
+                                    Text(
+                                        text = voiceState.selectedVoiceName?.let { "Active voice: $it" }
+                                            ?: "Warm conversational tone (${voiceState.selectedLanguage.label})",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
                                 Switch(
                                     checked = voiceState.autoSpeakReplies,
                                     onCheckedChange = onSetAutoSpeak,
@@ -544,6 +556,70 @@ fun VoiceAssistantScreen(
                                     onCheckedChange = onSetContinuousTurn,
                                     modifier = Modifier.testTag("live_continuous_turn_switch"),
                                 )
+                            }
+
+                            // Millisecond Real-Time Audio Clarity Filter
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                val filter = voiceState.audioFilter
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "10 ms Audio Clarity Filter",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                        )
+                                        val telemetry = if (filter.framesProcessed > 0L) {
+                                            "${filter.backendLabel} · ${"%.2f".format(filter.lastProcessTimeMs)} ms"
+                                        } else {
+                                            "${filter.backendLabel} · Low-latency noise reduction"
+                                        }
+                                        Text(
+                                            text = telemetry,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    Switch(
+                                        checked = filter.enabled,
+                                        onCheckedChange = onSetAudioFilterEnabled,
+                                        modifier = Modifier.testTag("audio_filter_toggle_switch"),
+                                    )
+                                }
+
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    NoiseFilterMode.entries.forEach { mode ->
+                                        FilterChip(
+                                            selected = filter.mode == mode,
+                                            onClick = { onSelectNoiseFilterMode(mode) },
+                                            label = { Text(mode.label) },
+                                            modifier = Modifier.testTag("audio_filter_mode_${mode.name.lowercase()}"),
+                                        )
+                                    }
+                                }
+
+                                if (filter.errorNote != null) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text = filter.errorNote,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = nexioColors.warning,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        TextButton(onClick = onClearAudioFilterError) {
+                                            Text("Dismiss")
+                                        }
+                                    }
+                                }
                             }
 
                             if (voiceState.partialTranscript.isNotBlank()) {

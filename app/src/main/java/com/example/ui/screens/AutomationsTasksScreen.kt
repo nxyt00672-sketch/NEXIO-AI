@@ -56,6 +56,9 @@ import com.example.core.ai.ConnectionUiState
 import com.example.core.entitlement.EntitlementState
 import com.example.core.entitlement.FeatureGate
 import com.example.core.ui.ModuleErrorBoundary
+import com.example.modules.automation.AutomationActionType
+import com.example.modules.automation.AutomationRulesUiState
+import com.example.modules.automation.AutomationTriggerType
 import com.example.modules.automation.AutomationUiState
 import com.example.modules.automation.EcosystemActionPreset
 import com.example.modules.automation.EcosystemPlatform
@@ -63,6 +66,10 @@ import com.example.modules.automation.PhoneActionIntentHelper
 import com.example.modules.automation.PhoneActionRequest
 import com.example.modules.automation.TranslationDirection
 import com.example.modules.automation.UiActionRequest
+import com.example.modules.automation.YouTubeAutomationUiState
+import com.example.modules.automation.YouTubeContentFormat
+import com.example.modules.automation.YouTubeIdeaSuggestion
+import com.example.modules.automation.YouTubeLaunchKind
 import com.example.modules.ownervoice.OwnerVoiceState
 import com.example.modules.taskagent.AgentStage
 import com.example.modules.taskagent.AgentTask
@@ -83,6 +90,8 @@ fun AutomationsTasksScreen(
     entitlementState: EntitlementState,
     ownerVoiceState: OwnerVoiceState,
     automationState: AutomationUiState,
+    youTubeState: YouTubeAutomationUiState = YouTubeAutomationUiState(),
+    rulesState: AutomationRulesUiState = AutomationRulesUiState(),
     taskAgentState: TaskAgentUiState,
     onRetryConnection: () -> Unit,
     onPreparePhoneAction: (PhoneActionRequest) -> Unit,
@@ -110,6 +119,52 @@ fun AutomationsTasksScreen(
     onRequestEcosystemConfirm: (EcosystemPlatform) -> Unit,
     onConfirmEcosystem: (EcosystemPlatform, Boolean, String?, Boolean) -> Unit,
     onClearAutomationError: () -> Unit,
+    onYtUpdateResearchQuery: (String) -> Unit = {},
+    onYtSelectFormat: (YouTubeContentFormat) -> Unit = {},
+    onYtResearchIdeas: () -> Unit = {},
+    onYtSelectIdea: (YouTubeIdeaSuggestion) -> Unit = {},
+    onYtUpdateActiveTopic: (String) -> Unit = {},
+    onYtUpdateTitle: (String) -> Unit = {},
+    onYtUpdateHook: (String) -> Unit = {},
+    onYtUpdateDescription: (String) -> Unit = {},
+    onYtUpdateTags: (String) -> Unit = {},
+    onYtUpdateChapters: (String) -> Unit = {},
+    onYtUpdateScriptOutline: (String) -> Unit = {},
+    onYtUpdateTarget: (String) -> Unit = {},
+    onYtDraftPackage: () -> Unit = {},
+    onYtQueueIdea: (String) -> Unit = {},
+    onYtSaveWorkbenchToQueue: () -> Unit = {},
+    onYtUpdateEditingQueueItem: () -> Unit = {},
+    onYtCancelWorkbenchEdit: () -> Unit = {},
+    onYtRunBatchQueue: () -> Unit = {},
+    onYtPauseBatchQueue: () -> Unit = {},
+    onYtResumeBatchQueue: () -> Unit = {},
+    onYtStopBatchQueue: () -> Unit = {},
+    onYtDraftOrRetryQueueItem: (String) -> Unit = {},
+    onYtMoveQueueItemUp: (String) -> Unit = {},
+    onYtMoveQueueItemDown: (String) -> Unit = {},
+    onYtLoadQueueItem: (String) -> Unit = {},
+    onYtRemoveQueueItem: (String) -> Unit = {},
+    onYtClipboardCopy: (String) -> Unit = {},
+    onYtRequestLaunch: (YouTubeLaunchKind, String?) -> Unit = { _, _ -> },
+    onYtConfirmLaunch: (Boolean, String?, Boolean) -> Unit = { _, _, _ -> },
+    onYtClearError: () -> Unit = {},
+    onRuleToggle: (String) -> Unit = {},
+    onRuleRun: (String) -> Unit = {},
+    onRuleRetry: (String) -> Unit = {},
+    onRuleMoveUp: (String) -> Unit = {},
+    onRuleMoveDown: (String) -> Unit = {},
+    onRuleUpdateOutput: (String, String) -> Unit = { _, _ -> },
+    onRuleRequestActionConfirm: (String) -> Unit = {},
+    onRuleClipboardCopy: (String) -> Unit = {},
+    onRuleDelete: (String) -> Unit = {},
+    onRuleCreate: (String, AutomationTriggerType, String, AutomationActionType, String, String) -> Unit = { _, _, _, _, _, _ -> },
+    onRulesRunQueue: () -> Unit = {},
+    onRulesPauseQueue: () -> Unit = {},
+    onRulesResumeQueue: () -> Unit = {},
+    onRulesStopQueue: () -> Unit = {},
+    onRuleConfirmAction: (Boolean, String?, Boolean) -> Unit = { _, _, _ -> },
+    onRulesClearError: () -> Unit = {},
     onEnqueueTask: (String) -> Unit,
     onApproveTaskPermission: (String) -> Unit,
     onRejectTaskPermission: (String) -> Unit,
@@ -240,6 +295,89 @@ fun AutomationsTasksScreen(
                         hasKeyStored = connectionState.hasKeyStored,
                         onRetry = onRetryConnection,
                         onOpenSettings = onOpenSettingsApi,
+                    )
+                }
+            }
+
+            // SECTION 0: YouTube Automation & Repeatable Workflow Rules
+            item {
+                NexioSectionHeader(
+                    title = "YouTube Automation",
+                    subtitle = "Ideas, Gemini package drafting & local batch queue",
+                )
+            }
+
+            item {
+                ModuleErrorBoundary(
+                    moduleName = "YouTubeAutomationModule",
+                    errorMessage = youTubeState.moduleError,
+                    onRecover = onYtClearError,
+                ) {
+                    YouTubeAutomationCard(
+                        state = youTubeState,
+                        onUpdateResearchQuery = onYtUpdateResearchQuery,
+                        onSelectFormat = onYtSelectFormat,
+                        onResearchIdeas = onYtResearchIdeas,
+                        onSelectIdea = onYtSelectIdea,
+                        onUpdateActiveTopic = onYtUpdateActiveTopic,
+                        onUpdateTitle = onYtUpdateTitle,
+                        onUpdateHook = onYtUpdateHook,
+                        onUpdateDescription = onYtUpdateDescription,
+                        onUpdateTags = onYtUpdateTags,
+                        onUpdateChapters = onYtUpdateChapters,
+                        onUpdateScriptOutline = onYtUpdateScriptOutline,
+                        onUpdateYouTubeTarget = onYtUpdateTarget,
+                        onDraftPackage = onYtDraftPackage,
+                        onQueueIdea = onYtQueueIdea,
+                        onSaveWorkbenchToQueue = onYtSaveWorkbenchToQueue,
+                        onUpdateEditingQueueItem = onYtUpdateEditingQueueItem,
+                        onCancelWorkbenchEdit = onYtCancelWorkbenchEdit,
+                        onRunBatchQueue = onYtRunBatchQueue,
+                        onPauseBatchQueue = onYtPauseBatchQueue,
+                        onResumeBatchQueue = onYtResumeBatchQueue,
+                        onStopBatchQueue = onYtStopBatchQueue,
+                        onDraftOrRetryQueueItem = onYtDraftOrRetryQueueItem,
+                        onMoveQueueItemUp = onYtMoveQueueItemUp,
+                        onMoveQueueItemDown = onYtMoveQueueItemDown,
+                        onLoadQueueItem = onYtLoadQueueItem,
+                        onRemoveQueueItem = onYtRemoveQueueItem,
+                        onClipboardCopy = onYtClipboardCopy,
+                        onRequestLaunch = onYtRequestLaunch,
+                        onConfirmLaunch = onYtConfirmLaunch,
+                    )
+                }
+            }
+
+            item {
+                NexioSectionHeader(
+                    title = "Automation Rules",
+                    subtitle = "Trigger → AI Draft → Confirmed Action",
+                )
+            }
+
+            item {
+                ModuleErrorBoundary(
+                    moduleName = "AutomationRulesEngine",
+                    errorMessage = rulesState.moduleError,
+                    onRecover = onRulesClearError,
+                ) {
+                    AutomationRulesCard(
+                        state = rulesState,
+                        onToggleRule = onRuleToggle,
+                        onRunRule = onRuleRun,
+                        onRetryRule = onRuleRetry,
+                        onMoveRuleUp = onRuleMoveUp,
+                        onMoveRuleDown = onRuleMoveDown,
+                        onUpdateRuleOutput = onRuleUpdateOutput,
+                        onRequestRuleActionConfirmation = onRuleRequestActionConfirm,
+                        onClipboardCopy = onRuleClipboardCopy,
+                        onDeleteRule = onRuleDelete,
+                        onCreateRule = onRuleCreate,
+                        onRunEnabledQueue = onRulesRunQueue,
+                        onPauseActiveRun = onRulesPauseQueue,
+                        onResumeQueue = onRulesResumeQueue,
+                        onStopActiveRun = onRulesStopQueue,
+                        onConfirmRuleAction = onRuleConfirmAction,
                     )
                 }
             }

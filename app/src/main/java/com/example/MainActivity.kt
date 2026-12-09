@@ -41,7 +41,10 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.core.ai.ConnectionUiState
 import com.example.core.entitlement.EntitlementState
+import com.example.core.profile.UserProfileState
+import com.example.modules.automation.AutomationRulesUiState
 import com.example.modules.automation.AutomationUiState
+import com.example.modules.automation.YouTubeAutomationUiState
 import com.example.modules.character.CharacterState
 import com.example.modules.character.CharacterViewportMode
 import com.example.modules.character.FloatingCharacterOverlay
@@ -56,6 +59,7 @@ import com.example.ui.navigation.NexioDestination
 import com.example.ui.navigation.NexioRoutes
 import com.example.ui.screens.AutomationsTasksScreen
 import com.example.ui.screens.HomeHubScreen
+import com.example.ui.screens.OnboardingScreen
 import com.example.ui.screens.SettingsApiScreen
 import com.example.ui.screens.VoiceAssistantScreen
 import com.example.ui.theme.NexioTheme
@@ -67,6 +71,7 @@ class MainActivity : ComponentActivity() {
         val app = application as NexioApplication
         MainViewModel.Factory(
             themeController = app.themeController,
+            userProfileStore = app.userProfileStore,
             connectionManager = app.connectionManager,
             entitlementManager = app.entitlementManager,
             chatModule = app.chatModule,
@@ -74,6 +79,8 @@ class MainActivity : ComponentActivity() {
             ownerVoiceModule = app.ownerVoiceModule,
             characterModule = app.characterModule,
             automationModule = app.automationModule,
+            youTubeAutomationModule = app.youTubeAutomationModule,
+            automationRulesEngine = app.automationRulesEngine,
             taskAgentModule = app.taskAgentModule,
         )
     }
@@ -83,6 +90,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         setContent {
             val themeState by viewModel.themeState.collectAsStateWithLifecycle()
+            val userProfileState by viewModel.userProfileState.collectAsStateWithLifecycle()
             val connectionState by viewModel.connectionState.collectAsStateWithLifecycle()
             val entitlementState by viewModel.entitlementState.collectAsStateWithLifecycle()
             val chatState by viewModel.chatState.collectAsStateWithLifecycle()
@@ -90,6 +98,8 @@ class MainActivity : ComponentActivity() {
             val ownerVoiceState by viewModel.ownerVoiceState.collectAsStateWithLifecycle()
             val characterState by viewModel.characterState.collectAsStateWithLifecycle()
             val automationState by viewModel.automationState.collectAsStateWithLifecycle()
+            val youTubeAutomationState by viewModel.youTubeAutomationState.collectAsStateWithLifecycle()
+            val automationRulesState by viewModel.automationRulesState.collectAsStateWithLifecycle()
             val taskAgentState by viewModel.taskAgentState.collectAsStateWithLifecycle()
             val showBrandIntro by viewModel.showBrandIntro.collectAsStateWithLifecycle()
 
@@ -98,18 +108,45 @@ class MainActivity : ComponentActivity() {
                 forceDarkSystemBars = showBrandIntro,
             ) {
                 Box(modifier = Modifier.fillMaxSize()) {
-                    NexioNavigationShell(
-                        viewModel = viewModel,
-                        themeMode = themeState.mode,
-                        connectionState = connectionState,
-                        entitlementState = entitlementState,
-                        chatState = chatState,
-                        voiceState = voiceState,
-                        ownerVoiceState = ownerVoiceState,
-                        characterState = characterState,
-                        automationState = automationState,
-                        taskAgentState = taskAgentState,
-                    )
+                    if (userProfileState.isLoaded && !userProfileState.onboardingCompleted) {
+                        OnboardingScreen(
+                            initialProfile = userProfileState,
+                            onSaveProfile = { name, ageInput, markCompleted ->
+                                viewModel.saveUserProfile(
+                                    preferredName = name,
+                                    ageInput = ageInput,
+                                    markOnboardingCompleted = markCompleted,
+                                )
+                            },
+                            onSkipAll = { name, ageInput ->
+                                viewModel.saveUserProfile(
+                                    preferredName = name,
+                                    ageInput = ageInput,
+                                    markOnboardingCompleted = true,
+                                )
+                            },
+                            onSyncMicPermission = { viewModel.voiceModule.updateMicPermission(it) },
+                            onSyncAccessibilityPermission = {
+                                viewModel.automationModule.refreshAccessibilityAvailability(it)
+                            },
+                        )
+                    } else if (userProfileState.isLoaded) {
+                        NexioNavigationShell(
+                            viewModel = viewModel,
+                            themeMode = themeState.mode,
+                            userProfileState = userProfileState,
+                            connectionState = connectionState,
+                            entitlementState = entitlementState,
+                            chatState = chatState,
+                            voiceState = voiceState,
+                            ownerVoiceState = ownerVoiceState,
+                            characterState = characterState,
+                            automationState = automationState,
+                            youTubeAutomationState = youTubeAutomationState,
+                            automationRulesState = automationRulesState,
+                            taskAgentState = taskAgentState,
+                        )
+                    }
 
                     AnimatedVisibility(
                         visible = showBrandIntro,
@@ -137,6 +174,7 @@ class MainActivity : ComponentActivity() {
 private fun NexioNavigationShell(
     viewModel: MainViewModel,
     themeMode: ThemeMode,
+    userProfileState: UserProfileState,
     connectionState: ConnectionUiState,
     entitlementState: EntitlementState,
     chatState: ChatUiState,
@@ -144,6 +182,8 @@ private fun NexioNavigationShell(
     ownerVoiceState: OwnerVoiceState,
     characterState: CharacterState,
     automationState: AutomationUiState,
+    youTubeAutomationState: YouTubeAutomationUiState,
+    automationRulesState: AutomationRulesUiState,
     taskAgentState: TaskAgentUiState,
 ) {
     val navController = rememberNavController()
@@ -255,9 +295,18 @@ private fun NexioNavigationShell(
                                 onSendMessage = { viewModel.chatModule.sendMessage(it) },
                                 onRetryMessage = { viewModel.chatModule.retryLastPrompt(it) },
                                 onStopGeneration = { viewModel.chatModule.stopGeneration() },
-                                onClearChat = { viewModel.chatModule.clearConversation() },
+                                onClearChat = {
+                                    viewModel.voiceModule.stopSpeaking()
+                                    viewModel.chatModule.clearConversation()
+                                },
                                 onClearChatModuleError = { viewModel.chatModule.clearModuleError() },
                                 onNavigate = { navigateTo(it) },
+                                chatAutoSpeakEnabled = voiceState.chatAutoSpeakEnabled,
+                                activeSpeakingMessageId = voiceState.activeChatMessageIdSpeaking,
+                                onToggleChatAutoSpeak = { viewModel.voiceModule.setChatAutoSpeakEnabled(it) },
+                                onToggleLikeMessage = { viewModel.chatModule.toggleLikeMessage(it.id) },
+                                onSpeakChatMessage = { msg -> viewModel.voiceModule.speakChatMessage(msg.id, msg.text) },
+                                onStopSpeaking = { viewModel.voiceModule.stopSpeaking() },
                             )
                         }
                         composable(NexioRoutes.ROUTE_VOICE_ASSISTANT) {
@@ -299,6 +348,9 @@ private fun NexioNavigationShell(
                                 onClearCharacterError = { viewModel.characterModule.clearModuleError() },
                                 onRetryConnection = { viewModel.testConnection() },
                                 onOpenSettingsApi = { navigateTo(NexioRoutes.ROUTE_SETTINGS_API) },
+                                onSetAudioFilterEnabled = { viewModel.voiceModule.setAudioFilterEnabled(it) },
+                                onSelectNoiseFilterMode = { viewModel.voiceModule.setNoiseFilterMode(it) },
+                                onClearAudioFilterError = { viewModel.voiceModule.clearAudioFilterError() },
                             )
                         }
                         composable(NexioRoutes.ROUTE_AUTOMATIONS) {
@@ -307,6 +359,8 @@ private fun NexioNavigationShell(
                                 entitlementState = entitlementState,
                                 ownerVoiceState = ownerVoiceState,
                                 automationState = automationState,
+                                youTubeState = youTubeAutomationState,
+                                rulesState = automationRulesState,
                                 taskAgentState = taskAgentState,
                                 onRetryConnection = { viewModel.testConnection() },
                                 onPreparePhoneAction = { viewModel.automationModule.preparePhoneAction(it) },
@@ -334,6 +388,54 @@ private fun NexioNavigationShell(
                                 onRequestEcosystemConfirm = { viewModel.automationModule.requestEcosystemConfirmation(it) },
                                 onConfirmEcosystem = { platform, ok, note, succeeded -> viewModel.automationModule.confirmEcosystemPreview(platform, ok, note, succeeded) },
                                 onClearAutomationError = { viewModel.automationModule.clearModuleError() },
+                                onYtUpdateResearchQuery = { viewModel.youTubeAutomationModule.updateResearchQuery(it) },
+                                onYtSelectFormat = { viewModel.youTubeAutomationModule.selectFormat(it) },
+                                onYtResearchIdeas = { viewModel.youTubeAutomationModule.researchTopicsAndKeywords() },
+                                onYtSelectIdea = { viewModel.youTubeAutomationModule.selectIdeaSuggestion(it) },
+                                onYtUpdateActiveTopic = { viewModel.youTubeAutomationModule.updateActiveTopic(it) },
+                                onYtUpdateTitle = { viewModel.youTubeAutomationModule.updateDraftTitle(it) },
+                                onYtUpdateHook = { viewModel.youTubeAutomationModule.updateDraftHook(it) },
+                                onYtUpdateDescription = { viewModel.youTubeAutomationModule.updateDraftDescription(it) },
+                                onYtUpdateTags = { viewModel.youTubeAutomationModule.updateDraftTags(it) },
+                                onYtUpdateChapters = { viewModel.youTubeAutomationModule.updateDraftChapters(it) },
+                                onYtUpdateScriptOutline = { viewModel.youTubeAutomationModule.updateDraftScriptOutline(it) },
+                                onYtUpdateTarget = { viewModel.youTubeAutomationModule.updateYouTubeTargetInput(it) },
+                                onYtDraftPackage = { viewModel.youTubeAutomationModule.draftVideoPackage() },
+                                onYtQueueIdea = { viewModel.youTubeAutomationModule.addIdeaToQueue(it) },
+                                onYtSaveWorkbenchToQueue = { viewModel.youTubeAutomationModule.saveWorkbenchToQueue() },
+                                onYtUpdateEditingQueueItem = { viewModel.youTubeAutomationModule.updateEditingQueueItem() },
+                                onYtCancelWorkbenchEdit = { viewModel.youTubeAutomationModule.cancelWorkbenchEdit() },
+                                onYtRunBatchQueue = { viewModel.youTubeAutomationModule.runBatchDraftQueue() },
+                                onYtPauseBatchQueue = { viewModel.youTubeAutomationModule.pauseBatchDraftQueue() },
+                                onYtResumeBatchQueue = { viewModel.youTubeAutomationModule.resumeBatchDraftQueue() },
+                                onYtStopBatchQueue = { viewModel.youTubeAutomationModule.stopBatchDraftQueue() },
+                                onYtDraftOrRetryQueueItem = { viewModel.youTubeAutomationModule.draftOrRetryQueueItem(it) },
+                                onYtMoveQueueItemUp = { viewModel.youTubeAutomationModule.moveQueueItemUp(it) },
+                                onYtMoveQueueItemDown = { viewModel.youTubeAutomationModule.moveQueueItemDown(it) },
+                                onYtLoadQueueItem = { viewModel.youTubeAutomationModule.loadQueueItemToWorkbench(it) },
+                                onYtRemoveQueueItem = { viewModel.youTubeAutomationModule.removeQueueItem(it) },
+                                onYtClipboardCopy = { viewModel.youTubeAutomationModule.recordClipboardCopy(it) },
+                                onYtRequestLaunch = { kind, itemId -> viewModel.youTubeAutomationModule.requestLaunchConfirmation(kind, itemId) },
+                                onYtConfirmLaunch = { ok, msg, succeeded -> viewModel.youTubeAutomationModule.confirmLaunch(ok, msg, succeeded) },
+                                onYtClearError = { viewModel.youTubeAutomationModule.clearModuleError() },
+                                onRuleToggle = { viewModel.automationRulesEngine.toggleRuleEnabled(it) },
+                                onRuleRun = { viewModel.automationRulesEngine.runRule(it) },
+                                onRuleRetry = { viewModel.automationRulesEngine.retryRule(it) },
+                                onRuleMoveUp = { viewModel.automationRulesEngine.moveRuleUp(it) },
+                                onRuleMoveDown = { viewModel.automationRulesEngine.moveRuleDown(it) },
+                                onRuleUpdateOutput = { id, out -> viewModel.automationRulesEngine.updateRuleOutput(id, out) },
+                                onRuleRequestActionConfirm = { viewModel.automationRulesEngine.requestRuleActionConfirmation(it) },
+                                onRuleClipboardCopy = { viewModel.automationRulesEngine.recordClipboardCopy(it) },
+                                onRuleDelete = { viewModel.automationRulesEngine.deleteRule(it) },
+                                onRuleCreate = { name, trig, prompt, act, target, sched ->
+                                    viewModel.automationRulesEngine.createRule(name, trig, prompt, act, target, sched)
+                                },
+                                onRulesRunQueue = { viewModel.automationRulesEngine.runEnabledQueue() },
+                                onRulesPauseQueue = { viewModel.automationRulesEngine.pauseActiveRun() },
+                                onRulesResumeQueue = { viewModel.automationRulesEngine.resumeQueue() },
+                                onRulesStopQueue = { viewModel.automationRulesEngine.stopActiveRun() },
+                                onRuleConfirmAction = { ok, msg, succeeded -> viewModel.automationRulesEngine.confirmRuleAction(ok, msg, succeeded) },
+                                onRulesClearError = { viewModel.automationRulesEngine.clearModuleError() },
                                 onEnqueueTask = { viewModel.taskAgentModule.enqueueTask(it) },
                                 onApproveTaskPermission = { viewModel.taskAgentModule.approvePermission(it) },
                                 onRejectTaskPermission = { viewModel.taskAgentModule.rejectPermission(it) },
@@ -351,6 +453,7 @@ private fun NexioNavigationShell(
                                 connectionState = connectionState,
                                 entitlementState = entitlementState,
                                 themeMode = themeMode,
+                                userProfileState = userProfileState,
                                 onSaveAndTestKey = { viewModel.saveAndTestApiKey(it) },
                                 onTestConnection = { viewModel.testConnection() },
                                 onClearKey = { viewModel.clearApiKey() },
@@ -358,6 +461,17 @@ private fun NexioNavigationShell(
                                 onSelectThemeMode = { viewModel.setThemeMode(it) },
                                 onReplayIntro = { viewModel.replayBrandIntro() },
                                 onToggleProPreview = { viewModel.setProPreviewEnabled(it) },
+                                onSaveUserProfile = { name, ageInput ->
+                                    viewModel.saveUserProfile(
+                                        preferredName = name,
+                                        ageInput = ageInput,
+                                        markOnboardingCompleted = true,
+                                    )
+                                },
+                                onSyncMicPermission = { viewModel.voiceModule.updateMicPermission(it) },
+                                onSyncAccessibilityPermission = {
+                                    viewModel.automationModule.refreshAccessibilityAvailability(it)
+                                },
                             )
                         }
                     }

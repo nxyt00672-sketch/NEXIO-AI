@@ -26,6 +26,9 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.outlined.ThumbUp
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.DarkMode
@@ -37,6 +40,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SettingsBrightness
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.ThumbUp
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledIconButton
@@ -50,6 +54,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -109,6 +114,12 @@ fun HomeHubScreen(
     onClearChat: () -> Unit,
     onClearChatModuleError: () -> Unit,
     onNavigate: (String) -> Unit,
+    chatAutoSpeakEnabled: Boolean = false,
+    activeSpeakingMessageId: String? = null,
+    onToggleChatAutoSpeak: (Boolean) -> Unit = {},
+    onToggleLikeMessage: (ChatMessage) -> Unit = {},
+    onSpeakChatMessage: (ChatMessage) -> Unit = {},
+    onStopSpeaking: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val nexioColors = LocalNexioColors.current
@@ -219,7 +230,7 @@ fun HomeHubScreen(
                 }
             }
 
-            // Language selector for Hindi, English, Hinglish
+            // Language selector for Hindi, English, Hinglish + Natural Female Voice Read toggle
             LazyRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -230,6 +241,25 @@ fun HomeHubScreen(
                         onClick = { onSelectLanguage(mode) },
                         label = { Text(mode.label) },
                         modifier = Modifier.testTag("chat_lang_${mode.name.lowercase()}"),
+                    )
+                }
+                item {
+                    FilterChip(
+                        selected = chatAutoSpeakEnabled,
+                        onClick = { onToggleChatAutoSpeak(!chatAutoSpeakEnabled) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = if (chatAutoSpeakEnabled) {
+                                    Icons.AutoMirrored.Rounded.VolumeUp
+                                } else {
+                                    Icons.AutoMirrored.Rounded.VolumeOff
+                                },
+                                contentDescription = "Toggle voice reading for chat replies",
+                                modifier = Modifier.size(16.dp),
+                            )
+                        },
+                        label = { Text(if (chatAutoSpeakEnabled) "Voice: On" else "Voice: Off") },
+                        modifier = Modifier.testTag("chat_voice_read_toggle"),
                     )
                 }
             }
@@ -261,6 +291,15 @@ fun HomeHubScreen(
                             items(chatState.messages, key = { it.id }) { msg ->
                                 ChatBubble(
                                     message = msg,
+                                    isSpeakingThis = activeSpeakingMessageId == msg.id,
+                                    onToggleLike = { onToggleLikeMessage(msg) },
+                                    onToggleSpeak = {
+                                        if (activeSpeakingMessageId == msg.id) {
+                                            onStopSpeaking()
+                                        } else {
+                                            onSpeakChatMessage(msg)
+                                        }
+                                    },
                                     onRetry = { onRetryMessage(msg) },
                                     onOpenSettings = { onNavigate(NexioRoutes.ROUTE_SETTINGS_API) },
                                 )
@@ -537,11 +576,15 @@ private fun EmptyChatWelcome(
 @Composable
 private fun ChatBubble(
     message: ChatMessage,
+    isSpeakingThis: Boolean,
+    onToggleLike: () -> Unit,
+    onToggleSpeak: () -> Unit,
     onRetry: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
     val nexioColors = LocalNexioColors.current
     val isUser = message.role == ChatRole.USER
+    val isAssistant = message.role == ChatRole.ASSISTANT
     val isError = message.role == ChatRole.ERROR
 
     Row(
@@ -598,6 +641,127 @@ private fun ChatBubble(
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurface,
                 )
+
+                if (isAssistant) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Surface(
+                            onClick = onToggleLike,
+                            shape = CircleShape,
+                            color = if (message.isLiked) {
+                                MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                            } else {
+                                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                            },
+                            border = BorderStroke(
+                                1.dp,
+                                if (message.isLiked) {
+                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
+                                } else {
+                                    nexioColors.glassBorder.copy(alpha = 0.45f)
+                                },
+                            ),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("chat_like_${message.id}"),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                Icon(
+                                    imageVector = if (message.isLiked) {
+                                        Icons.Rounded.ThumbUp
+                                    } else {
+                                        Icons.Outlined.ThumbUp
+                                    },
+                                    contentDescription = if (message.isLiked) {
+                                        "Unlike reply"
+                                    } else {
+                                        "Like reply"
+                                    },
+                                    tint = if (message.isLiked) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    modifier = Modifier.size(15.dp),
+                                )
+                                Text(
+                                    text = if (message.isLiked) "Liked" else "Like",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontWeight = if (message.isLiked) FontWeight.SemiBold else FontWeight.Medium,
+                                    ),
+                                    color = if (message.isLiked) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                )
+                            }
+                        }
+
+                        Surface(
+                            onClick = onToggleSpeak,
+                            shape = CircleShape,
+                            color = if (isSpeakingThis) {
+                                MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                            } else {
+                                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                            },
+                            border = BorderStroke(
+                                1.dp,
+                                if (isSpeakingThis) {
+                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)
+                                } else {
+                                    nexioColors.glassBorder.copy(alpha = 0.45f)
+                                },
+                            ),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("chat_speak_${message.id}"),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                Icon(
+                                    imageVector = if (isSpeakingThis) {
+                                        Icons.Rounded.Stop
+                                    } else {
+                                        Icons.AutoMirrored.Rounded.VolumeUp
+                                    },
+                                    contentDescription = if (isSpeakingThis) {
+                                        "Stop listening"
+                                    } else {
+                                        "Listen to reply"
+                                    },
+                                    tint = if (isSpeakingThis) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Text(
+                                    text = if (isSpeakingThis) "Stop" else "Listen",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontWeight = if (isSpeakingThis) FontWeight.SemiBold else FontWeight.Medium,
+                                    ),
+                                    color = if (isSpeakingThis) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
 
                 if (isError) {
                     Row(

@@ -52,6 +52,7 @@ data class ChatMessage(
     val languageLabel: String = "",
     val latencyMs: Long? = null,
     val retryPrompt: String? = null,
+    val isLiked: Boolean = false,
     val timestampMillis: Long = System.currentTimeMillis(),
 )
 
@@ -71,6 +72,7 @@ data class ChatUiState(
 class ChatModule(
     private val connectionManager: ConnectionManager,
     dispatcher: kotlinx.coroutines.CoroutineDispatcher? = null,
+    private val onAssistantReply: ((messageId: String, text: String) -> Unit)? = null,
 ) {
     private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
         _state.update {
@@ -157,6 +159,20 @@ class ChatModule(
         _state.update { it.copy(moduleError = null) }
     }
 
+    fun toggleLikeMessage(messageId: String) {
+        _state.update { current ->
+            current.copy(
+                messages = current.messages.map { msg ->
+                    if (msg.id == messageId && msg.role == ChatRole.ASSISTANT) {
+                        msg.copy(isLiked = !msg.isLiked)
+                    } else {
+                        msg
+                    }
+                },
+            )
+        }
+    }
+
     private fun executePrompt(
         prompt: String,
         historyTurns: List<AiConversationTurn>,
@@ -166,7 +182,8 @@ class ChatModule(
         activeSendJob = scope.launch {
             try {
                 val systemInstruction =
-                    "You are NEXIO, a helpful, concise, privacy-respecting personal AI assistant inside NEXIO AI. " +
+                    "You are NEXIO, a warm, helpful, privacy-respecting female personal AI assistant inside NEXIO AI. " +
+                        "Respond in natural, concise, human-like conversational phrasing without stiff or robotic filler. " +
                         language.promptHint
 
                 when (
@@ -191,6 +208,7 @@ class ChatModule(
                                 lastError = null,
                             )
                         }
+                        runCatching { onAssistantReply?.invoke(replyMsg.id, replyMsg.text) }
                     }
                     is AiGenerationResult.Failure -> {
                         val errMsg = ChatMessage(

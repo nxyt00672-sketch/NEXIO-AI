@@ -6,6 +6,7 @@ import android.content.SharedPreferences
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import com.example.modules.voice.AudioFilterEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -84,6 +85,7 @@ class OwnerVoiceModule(
     context: Context? = null,
     dispatcher: CoroutineDispatcher? = null,
     private val enablePlatformMic: Boolean = context != null,
+    private val audioFilterEngine: AudioFilterEngine = AudioFilterEngine(),
 ) {
     private val prefs: SharedPreferences? = context?.applicationContext?.getSharedPreferences(
         PREFS_NAME,
@@ -442,6 +444,7 @@ class OwnerVoiceModule(
     fun onAppBackgrounded() {
         activeMicJob?.cancel()
         activeMicJob = null
+        audioFilterEngine.resetSessionBuffers()
         _state.update { current ->
             val wasSampling = current.enrollmentStatus == OwnerEnrollmentStatus.ENROLLING || current.isVerifyingMic
             current.copy(
@@ -510,7 +513,8 @@ class OwnerVoiceModule(
                     break
                 }
             }
-            collected.toShortArray()
+            val rawPcm = collected.toShortArray()
+            audioFilterEngine.processBuffer(rawPcm, SAMPLE_RATE_HZ)
         } catch (_: Exception) {
             ShortArray(0)
         } finally {
