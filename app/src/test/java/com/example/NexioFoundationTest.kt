@@ -2530,6 +2530,158 @@ class NexioFoundationTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun `reusable presets support variable substitution, custom edit rename delete, persistence, and queue loading`() = runTest {
+        val tempDir = java.nio.file.Files.createTempDirectory("nexio_presets_test").toFile()
+        val storeFile = java.io.File(tempDir, "nexio_presets_store.preferences_pb")
+        val dataStore = androidx.datastore.preferences.core.PreferenceDataStoreFactory.create(
+            scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO),
+            produceFile = { storeFile },
+        )
+
+        try {
+            val dispatcher = kotlinx.coroutines.test.StandardTestDispatcher(testScheduler)
+            val queueStore = com.example.modules.automation.AutomationQueueStore(dataStore)
+            val keyStore = InMemoryApiKeyStore().apply {
+                saveApiKey("gemini", "AIzaSyPresetsTestKey1234567")
+            }
+            val connectionManager = com.example.core.ai.ConnectionManager(
+                context = TestPrefsContext(),
+                keyStore = keyStore,
+                provider = FakeAiProvider(),
+            )
+            assertTrue(connectionManager.ensureConnectedOrRecover())
+
+            val ytModule = com.example.modules.automation.YouTubeAutomationModule(
+                connectionManager = connectionManager,
+                queueStore = queueStore,
+                dispatcher = dispatcher,
+                batchStepPaceMs = 1L,
+            )
+            val rulesEngine = com.example.modules.automation.AutomationRulesEngine(
+                connectionManager = connectionManager,
+                queueStore = queueStore,
+                youTubeModule = ytModule,
+                dispatcher = dispatcher,
+                stepPaceMs = 1L,
+            )
+            val presetsManager = com.example.modules.automation.AutomationPresetsManager(
+                queueStore = queueStore,
+                youTubeModule = ytModule,
+                rulesEngine = rulesEngine,
+                dispatcher = dispatcher,
+            )
+            testScheduler.advanceUntilIdle()
+
+            // Default built-in presets loaded cleanly
+            assertEquals(3, presetsManager.state.value.presets.size)
+
+            // Reject blank preset name safely without erroring ConnectionManager
+            assertEquals(
+                null,
+                presetsManager.savePreset(
+                    nameRaw = "   ",
+                    targetKind = com.example.modules.automation.PresetTargetKind.YOUTUBE_PACK,
+                    languageMode = com.example.modules.automation.TemplateLanguageMode.ENGLISH,
+                    youtubeFormat = com.example.modules.automation.YouTubeContentFormat.LONG_FORM,
+                    topicTemplateRaw = "{topic}",
+                    titleTemplateRaw = "{topic}",
+                    hookTemplateRaw = "",
+                    descriptionTemplateRaw = "",
+                    tagsTemplateRaw = "",
+                    chaptersTemplateRaw = "",
+                    scriptTemplateRaw = "",
+                    promptTemplateRaw = "",
+                    actionType = com.example.modules.automation.AutomationActionType.YOUTUBE_CONTENT_PREP,
+                ),
+            )
+            assertTrue(presetsManager.state.value.moduleError?.isNotBlank() == true)
+            presetsManager.clearModuleError()
+
+            // Create custom YouTube preset with placeholders
+            val customYtPreset = presetsManager.savePreset(
+                nameRaw = "Weekly Tutorial Pack",
+                targetKind = com.example.modules.automation.PresetTargetKind.YOUTUBE_PACK,
+                languageMode = com.example.modules.automation.TemplateLanguageMode.HINGLISH,
+                youtubeFormat = com.example.modules.automation.YouTubeContentFormat.TUTORIAL,
+                topicTemplateRaw = "{topic} for {audience}",
+                titleTemplateRaw = "{topic} Complete Tutorial | {channel}",
+                hookTemplateRaw = "{tone} walkthrough of {topic}",
+                descriptionTemplateRaw = "Learn {topic} for {audience} with {channel}.",
+                tagsTemplateRaw = "{topic}, {channel}, tutorial",
+                chaptersTemplateRaw = "00:00 Intro\n01:30 Steps",
+                scriptTemplateRaw = "1. Intro\n2. Demo",
+                promptTemplateRaw = "",
+                actionType = com.example.modules.automation.AutomationActionType.YOUTUBE_CONTENT_PREP,
+                defaultChannelRaw = "@NexioLab",
+                defaultAudienceRaw = "devs",
+                defaultToneRaw = "Crisp",
+            )
+            assertTrue(customYtPreset != null)
+
+            // Edit & Rename custom preset cleanly
+            assertTrue(presetsManager.renamePreset(customYtPreset!!.id, "Pro Tutorial Pack"))
+            assertEquals(
+                "Pro Tutorial Pack",
+                presetsManager.state.value.presets.first { it.id == customYtPreset.id }.name,
+            )
+
+            // Persist & reload into fresh instance
+            testScheduler.advanceUntilIdle()
+            presetsManager.awaitPersistence()
+
+            val reloadedPresets = com.example.modules.automation.AutomationPresetsManager(
+                queueStore = queueStore,
+                youTubeModule = ytModule,
+                rulesEngine = rulesEngine,
+                dispatcher = dispatcher,
+            )
+            testScheduler.advanceUntilIdle()
+            reloadedPresets.syncFromStore()
+            assertTrue(reloadedPresets.state.value.presets.any { it.name == "Pro Tutorial Pack" })
+
+            // Fill Smart Input Variables and queue YouTube preset in 1 tap
+            reloadedPresets.updateVarTopic("Kotlin Flows")
+            reloadedPresets.updateVarChannel("@SaifTech")
+            reloadedPresets.updateVarAudience("Android devs")
+            reloadedPresets.updateVarTone("Friendly")
+
+            assertTrue(reloadedPresets.applyPresetToQueue(customYtPreset.id))
+            val queuedYt = ytModule.state.value.queueItems.first()
+            assertEquals("Kotlin Flows Complete Tutorial | @SaifTech", queuedYt.title)
+            assertEquals("Friendly walkthrough of Kotlin Flows", queuedYt.hook)
+            assertTrue(queuedYt.description.contains("Android devs"))
+            assertEquals("@SaifTech", queuedYt.youtubeTarget)
+            assertEquals(com.example.modules.automation.YouTubeQueueStatus.READY, queuedYt.status)
+
+            // Load into YouTube workbench & capture a brand-new preset from workbench
+            assertTrue(reloadedPresets.loadPresetToYouTubeWorkbench(customYtPreset.id))
+            assertEquals("Kotlin Flows Complete Tutorial | @SaifTech", ytModule.state.value.draftTitle)
+            val captured = reloadedPresets.captureFromYouTubeWorkbench(
+                presetNameRaw = "Captured Workbench Pack",
+                ytState = ytModule.state.value,
+                languageMode = com.example.modules.automation.TemplateLanguageMode.ENGLISH,
+            )
+            assertTrue(captured != null)
+
+            // Apply built-in Hindi workflow preset into AutomationRulesEngine queue
+            assertTrue(reloadedPresets.applyPresetToQueue("preset_rule_hindi_share"))
+            val queuedRule = rulesEngine.state.value.rules.first()
+            assertTrue(queuedRule.name.contains("Kotlin Flows"))
+            assertTrue(queuedRule.promptTemplate.contains("Android devs"))
+            assertTrue(queuedRule.promptTemplate.contains("Hindi"))
+
+            // Delete custom preset cleanly and verify removal persists
+            reloadedPresets.deletePreset(captured!!.id)
+            testScheduler.advanceUntilIdle()
+            reloadedPresets.awaitPersistence()
+            assertFalse(reloadedPresets.state.value.presets.any { it.id == captured.id })
+            assertTrue(connectionManager.state.value.isReady)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
 }
 
 private class InMemoryApiKeyStore : com.example.core.security.ApiKeyStore {

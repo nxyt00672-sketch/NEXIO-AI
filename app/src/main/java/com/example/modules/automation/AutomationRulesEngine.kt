@@ -168,6 +168,19 @@ class AutomationRulesEngine(
         return newRule
     }
 
+    fun enqueueRuleFromTemplate(rule: AutomationRule): AutomationRule {
+        val updated = (listOf(rule) + _state.value.rules).take(25)
+        _state.update {
+            it.copy(
+                rules = updated,
+                queueStatusNote = "Queued workflow from preset: \"${rule.name}\".",
+                moduleError = null,
+            )
+        }
+        persistRules(updated)
+        return rule
+    }
+
     fun toggleRuleEnabled(ruleId: String) {
         val updated = _state.value.rules.map { rule ->
             if (rule.id == ruleId) rule.copy(isEnabled = !rule.isEnabled) else rule

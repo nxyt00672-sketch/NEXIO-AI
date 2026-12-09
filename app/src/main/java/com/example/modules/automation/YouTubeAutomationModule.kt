@@ -614,6 +614,38 @@ class YouTubeAutomationModule(
         }
     }
 
+    fun enqueueTemplateItem(item: YouTubeContentItem): YouTubeContentItem {
+        val next = (listOf(item) + _state.value.queueItems).take(30)
+        _state.update {
+            it.copy(
+                queueItems = next,
+                lastOutcomeNote = "Loaded preset \"${item.title.ifBlank { item.topic }}\" into YouTube queue.",
+                moduleError = null,
+            )
+        }
+        persistQueue(next)
+        return item
+    }
+
+    fun loadTemplateIntoWorkbench(item: YouTubeContentItem) {
+        _state.update {
+            it.copy(
+                selectedFormat = item.format,
+                activeTopic = item.topic,
+                draftTitle = item.title,
+                draftHook = item.hook,
+                draftDescription = item.description,
+                draftTags = item.tags,
+                draftChapters = item.chapters,
+                draftScriptOutline = item.scriptOutline,
+                youtubeTargetInput = item.youtubeTarget,
+                editingQueueItemId = null,
+                lastOutcomeNote = "Loaded preset \"${item.title.ifBlank { item.topic }}\" into workbench.",
+                moduleError = null,
+            )
+        }
+    }
+
     fun moveQueueItemUp(itemId: String) {
         val currentList = _state.value.queueItems
         val idx = currentList.indexOfFirst { it.id == itemId }

@@ -42,6 +42,7 @@ import androidx.navigation.compose.rememberNavController
 import com.example.core.ai.ConnectionUiState
 import com.example.core.entitlement.EntitlementState
 import com.example.core.profile.UserProfileState
+import com.example.modules.automation.AutomationPresetsUiState
 import com.example.modules.automation.AutomationRulesUiState
 import com.example.modules.automation.AutomationUiState
 import com.example.modules.automation.YouTubeAutomationUiState
@@ -81,6 +82,7 @@ class MainActivity : ComponentActivity() {
             automationModule = app.automationModule,
             youTubeAutomationModule = app.youTubeAutomationModule,
             automationRulesEngine = app.automationRulesEngine,
+            automationPresetsManager = app.automationPresetsManager,
             taskAgentModule = app.taskAgentModule,
         )
     }
@@ -100,6 +102,7 @@ class MainActivity : ComponentActivity() {
             val automationState by viewModel.automationState.collectAsStateWithLifecycle()
             val youTubeAutomationState by viewModel.youTubeAutomationState.collectAsStateWithLifecycle()
             val automationRulesState by viewModel.automationRulesState.collectAsStateWithLifecycle()
+            val automationPresetsState by viewModel.automationPresetsState.collectAsStateWithLifecycle()
             val taskAgentState by viewModel.taskAgentState.collectAsStateWithLifecycle()
             val showBrandIntro by viewModel.showBrandIntro.collectAsStateWithLifecycle()
 
@@ -144,6 +147,7 @@ class MainActivity : ComponentActivity() {
                             automationState = automationState,
                             youTubeAutomationState = youTubeAutomationState,
                             automationRulesState = automationRulesState,
+                            automationPresetsState = automationPresetsState,
                             taskAgentState = taskAgentState,
                         )
                     }
@@ -184,6 +188,7 @@ private fun NexioNavigationShell(
     automationState: AutomationUiState,
     youTubeAutomationState: YouTubeAutomationUiState,
     automationRulesState: AutomationRulesUiState,
+    automationPresetsState: AutomationPresetsUiState,
     taskAgentState: TaskAgentUiState,
 ) {
     val navController = rememberNavController()
@@ -361,6 +366,7 @@ private fun NexioNavigationShell(
                                 automationState = automationState,
                                 youTubeState = youTubeAutomationState,
                                 rulesState = automationRulesState,
+                                presetsState = automationPresetsState,
                                 taskAgentState = taskAgentState,
                                 onRetryConnection = { viewModel.testConnection() },
                                 onPreparePhoneAction = { viewModel.automationModule.preparePhoneAction(it) },
@@ -436,6 +442,40 @@ private fun NexioNavigationShell(
                                 onRulesStopQueue = { viewModel.automationRulesEngine.stopActiveRun() },
                                 onRuleConfirmAction = { ok, msg, succeeded -> viewModel.automationRulesEngine.confirmRuleAction(ok, msg, succeeded) },
                                 onRulesClearError = { viewModel.automationRulesEngine.clearModuleError() },
+                                onPresetUpdateVarTopic = { viewModel.automationPresetsManager.updateVarTopic(it) },
+                                onPresetUpdateVarChannel = { viewModel.automationPresetsManager.updateVarChannel(it) },
+                                onPresetUpdateVarAudience = { viewModel.automationPresetsManager.updateVarAudience(it) },
+                                onPresetUpdateVarTone = { viewModel.automationPresetsManager.updateVarTone(it) },
+                                onPresetApplyToQueue = { viewModel.automationPresetsManager.applyPresetToQueue(it) },
+                                onPresetLoadToWorkbench = { viewModel.automationPresetsManager.loadPresetToYouTubeWorkbench(it) },
+                                onPresetCaptureFromYt = { name, lang ->
+                                    viewModel.automationPresetsManager.captureFromYouTubeWorkbench(name, youTubeAutomationState, lang)
+                                },
+                                onPresetStartEditing = { viewModel.automationPresetsManager.startEditingPreset(it) },
+                                onPresetSave = { name, kind, lang, fmt, topicT, titleT, hookT, descT, tagsT, chapT, scriptT, promptT, act, ch, aud, tone, editId ->
+                                    viewModel.automationPresetsManager.savePreset(
+                                        nameRaw = name,
+                                        targetKind = kind,
+                                        languageMode = lang,
+                                        youtubeFormat = fmt,
+                                        topicTemplateRaw = topicT,
+                                        titleTemplateRaw = titleT,
+                                        hookTemplateRaw = hookT,
+                                        descriptionTemplateRaw = descT,
+                                        tagsTemplateRaw = tagsT,
+                                        chaptersTemplateRaw = chapT,
+                                        scriptTemplateRaw = scriptT,
+                                        promptTemplateRaw = promptT,
+                                        actionType = act,
+                                        defaultChannelRaw = ch,
+                                        defaultAudienceRaw = aud,
+                                        defaultToneRaw = tone,
+                                        editingId = editId,
+                                    )
+                                },
+                                onPresetDelete = { viewModel.automationPresetsManager.deletePreset(it) },
+                                onPresetRestoreDefaults = { viewModel.automationPresetsManager.restoreDefaultPresets() },
+                                onPresetClearError = { viewModel.automationPresetsManager.clearModuleError() },
                                 onEnqueueTask = { viewModel.taskAgentModule.enqueueTask(it) },
                                 onApproveTaskPermission = { viewModel.taskAgentModule.approvePermission(it) },
                                 onRejectTaskPermission = { viewModel.taskAgentModule.rejectPermission(it) },

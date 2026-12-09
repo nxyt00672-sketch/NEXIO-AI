@@ -57,6 +57,7 @@ import com.example.core.entitlement.EntitlementState
 import com.example.core.entitlement.FeatureGate
 import com.example.core.ui.ModuleErrorBoundary
 import com.example.modules.automation.AutomationActionType
+import com.example.modules.automation.AutomationPresetsUiState
 import com.example.modules.automation.AutomationRulesUiState
 import com.example.modules.automation.AutomationTriggerType
 import com.example.modules.automation.AutomationUiState
@@ -64,6 +65,8 @@ import com.example.modules.automation.EcosystemActionPreset
 import com.example.modules.automation.EcosystemPlatform
 import com.example.modules.automation.PhoneActionIntentHelper
 import com.example.modules.automation.PhoneActionRequest
+import com.example.modules.automation.PresetTargetKind
+import com.example.modules.automation.TemplateLanguageMode
 import com.example.modules.automation.TranslationDirection
 import com.example.modules.automation.UiActionRequest
 import com.example.modules.automation.YouTubeAutomationUiState
@@ -92,6 +95,7 @@ fun AutomationsTasksScreen(
     automationState: AutomationUiState,
     youTubeState: YouTubeAutomationUiState = YouTubeAutomationUiState(),
     rulesState: AutomationRulesUiState = AutomationRulesUiState(),
+    presetsState: AutomationPresetsUiState = AutomationPresetsUiState(),
     taskAgentState: TaskAgentUiState,
     onRetryConnection: () -> Unit,
     onPreparePhoneAction: (PhoneActionRequest) -> Unit,
@@ -165,6 +169,36 @@ fun AutomationsTasksScreen(
     onRulesStopQueue: () -> Unit = {},
     onRuleConfirmAction: (Boolean, String?, Boolean) -> Unit = { _, _, _ -> },
     onRulesClearError: () -> Unit = {},
+    onPresetUpdateVarTopic: (String) -> Unit = {},
+    onPresetUpdateVarChannel: (String) -> Unit = {},
+    onPresetUpdateVarAudience: (String) -> Unit = {},
+    onPresetUpdateVarTone: (String) -> Unit = {},
+    onPresetApplyToQueue: (String) -> Unit = {},
+    onPresetLoadToWorkbench: (String) -> Unit = {},
+    onPresetCaptureFromYt: (String, TemplateLanguageMode) -> Unit = { _, _ -> },
+    onPresetStartEditing: (String?) -> Unit = {},
+    onPresetSave: (
+        String,
+        PresetTargetKind,
+        TemplateLanguageMode,
+        YouTubeContentFormat,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        AutomationActionType,
+        String,
+        String,
+        String,
+        String?,
+    ) -> Unit = { _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _ -> },
+    onPresetDelete: (String) -> Unit = {},
+    onPresetRestoreDefaults: () -> Unit = {},
+    onPresetClearError: () -> Unit = {},
     onEnqueueTask: (String) -> Unit,
     onApproveTaskPermission: (String) -> Unit,
     onRejectTaskPermission: (String) -> Unit,
@@ -299,7 +333,39 @@ fun AutomationsTasksScreen(
                 }
             }
 
-            // SECTION 0: YouTube Automation & Repeatable Workflow Rules
+            // SECTION 0: Reusable Presets & Smart Variables + YouTube & Rules
+            item {
+                NexioSectionHeader(
+                    title = "Presets & Templates",
+                    subtitle = "Saved setups & {topic}/{channel}/{audience}/{tone} variables",
+                )
+            }
+
+            item {
+                ModuleErrorBoundary(
+                    moduleName = "AutomationPresetsManager",
+                    errorMessage = presetsState.moduleError,
+                    onRecover = onPresetClearError,
+                ) {
+                    AutomationPresetsCard(
+                        state = presetsState,
+                        youTubeState = youTubeState,
+                        onUpdateVarTopic = onPresetUpdateVarTopic,
+                        onUpdateVarChannel = onPresetUpdateVarChannel,
+                        onUpdateVarAudience = onPresetUpdateVarAudience,
+                        onUpdateVarTone = onPresetUpdateVarTone,
+                        onApplyPresetToQueue = onPresetApplyToQueue,
+                        onLoadPresetToWorkbench = onPresetLoadToWorkbench,
+                        onCaptureFromYouTubeWorkbench = onPresetCaptureFromYt,
+                        onStartEditingPreset = onPresetStartEditing,
+                        onSavePreset = onPresetSave,
+                        onDeletePreset = onPresetDelete,
+                        onRestoreDefaults = onPresetRestoreDefaults,
+                    )
+                }
+            }
+
+            // SECTION 0B: YouTube Automation & Repeatable Workflow Rules
             item {
                 NexioSectionHeader(
                     title = "YouTube Automation",

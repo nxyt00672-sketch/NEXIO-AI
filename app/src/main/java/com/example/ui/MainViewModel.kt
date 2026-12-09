@@ -9,6 +9,8 @@ import com.example.core.entitlement.EntitlementState
 import com.example.core.profile.UserProfileState
 import com.example.core.profile.UserProfileStore
 import com.example.modules.automation.AutomationModule
+import com.example.modules.automation.AutomationPresetsManager
+import com.example.modules.automation.AutomationPresetsUiState
 import com.example.modules.automation.AutomationRulesEngine
 import com.example.modules.automation.AutomationRulesUiState
 import com.example.modules.automation.AutomationUiState
@@ -43,6 +45,7 @@ class MainViewModel(
     val automationModule: AutomationModule,
     val youTubeAutomationModule: YouTubeAutomationModule,
     val automationRulesEngine: AutomationRulesEngine,
+    val automationPresetsManager: AutomationPresetsManager,
     val taskAgentModule: TaskAgentModule,
 ) : ViewModel() {
 
@@ -57,6 +60,7 @@ class MainViewModel(
     val automationState: StateFlow<AutomationUiState> = automationModule.state
     val youTubeAutomationState: StateFlow<YouTubeAutomationUiState> = youTubeAutomationModule.state
     val automationRulesState: StateFlow<AutomationRulesUiState> = automationRulesEngine.state
+    val automationPresetsState: StateFlow<AutomationPresetsUiState> = automationPresetsManager.state
     val taskAgentState: StateFlow<TaskAgentUiState> = taskAgentModule.state
 
     private val _showBrandIntro = MutableStateFlow(true)
@@ -108,6 +112,7 @@ class MainViewModel(
         private val automationModule: AutomationModule,
         private val youTubeAutomationModule: YouTubeAutomationModule,
         private val automationRulesEngine: AutomationRulesEngine,
+        private val automationPresetsManager: AutomationPresetsManager,
         private val taskAgentModule: TaskAgentModule,
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
@@ -124,6 +129,7 @@ class MainViewModel(
                 automationModule = automationModule,
                 youTubeAutomationModule = youTubeAutomationModule,
                 automationRulesEngine = automationRulesEngine,
+                automationPresetsManager = automationPresetsManager,
                 taskAgentModule = taskAgentModule,
             ) as T
         }

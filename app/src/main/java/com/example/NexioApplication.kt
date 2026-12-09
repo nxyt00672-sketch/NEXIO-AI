@@ -54,6 +54,9 @@ class NexioApplication : Application() {
     lateinit var automationRulesEngine: com.example.modules.automation.AutomationRulesEngine
         private set
 
+    lateinit var automationPresetsManager: com.example.modules.automation.AutomationPresetsManager
+        private set
+
     lateinit var taskAgentModule: TaskAgentModule
         private set
 
@@ -104,6 +107,11 @@ class NexioApplication : Application() {
             connectionManager = connectionManager,
             queueStore = automationQueueStore,
             youTubeModule = youTubeAutomationModule,
+        )
+        automationPresetsManager = com.example.modules.automation.AutomationPresetsManager(
+            queueStore = automationQueueStore,
+            youTubeModule = youTubeAutomationModule,
+            rulesEngine = automationRulesEngine,
         )
         taskAgentModule = TaskAgentModule(connectionManager)
     }
