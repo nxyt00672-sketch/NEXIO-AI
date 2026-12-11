@@ -2,8 +2,10 @@ package com.example.modules.voice
 
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -12,6 +14,7 @@ import android.speech.tts.UtteranceProgressListener
 import com.example.core.ai.AiConversationTurn
 import com.example.core.ai.AiError
 import com.example.core.ai.AiGenerationResult
+import com.example.core.ai.AiTtsResult
 import com.example.core.ai.AiTurnRole
 import com.example.core.ai.CompanionMode
 import com.example.core.ai.ConnectionManager
@@ -19,6 +22,10 @@ import com.example.core.ai.ConnectionStatus
 import com.example.core.ai.SafeContentGuard
 import com.example.core.entitlement.EntitlementManager
 import com.example.core.entitlement.FeatureGate
+import com.example.modules.automation.AccessibilityBridge
+import com.example.modules.automation.NexioPhoneToolCatalog
+import com.example.modules.automation.NexioPhoneToolExecutor
+import com.example.modules.automation.PendingToolConfirmation
 import com.example.modules.character.CharacterExpression
 import com.example.modules.character.CharacterGesture
 import com.example.modules.character.CharacterModule
@@ -37,6 +44,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.Locale
 import java.util.UUID
 
@@ -101,15 +110,28 @@ data class VoiceUiState(
     val audioFilter: AudioFilterState = AudioFilterState(),
     val statusNote: String = "Tap Start Live to speak",
     val moduleError: String? = null,
-)
+    val isMuted: Boolean = false,
+    val selectedLiveModelId: String = "",
+    val selectedLiveVoiceName: String = LiveAudioTransport.DEFAULT_WARM_FEMALE_VOICE,
+    val backgroundLiveEnabled: Boolean = true,
+    val idleTimeoutMinutes: Int = DEFAULT_IDLE_TIMEOUT_MINUTES,
+    val batteryOptPromptDismissed: Boolean = false,
+    val screenLookActive: Boolean = false,
+    val screenLookThermalNote: String? = null,
+    val pendingToolConfirmation: PendingToolConfirmation? = null,
+) {
+    companion object {
+        const val DEFAULT_IDLE_TIMEOUT_MINUTES = 10
+    }
+}
 
 /**
  * Real-time Gemini Live API native-audio & on-demand Chat TTS Voice module:
  * - Primary Live Mode uses [LiveAudioTransport] (`BidiGenerateContent` WebSocket + native-audio models)
  *   streaming 16 kHz filtered mic/system-audio PCM in and 24 kHz warm voice PCM out with instant barge-in.
- * - Enforces Free tier daily Live quota and Premium gating for Unlimited Live, Girlfriend mode,
- *   and Video/System-Audio playback capture.
- * - Preserves on-demand Chat Reply TTS (`speakChatMessage`) and typed fallback prompts cleanly.
+ * - Keeps Live sessions active in background via [LiveSessionService] when Background Live is enabled.
+ * - Supports Live phone actions (`functionDeclarations`), Pro Screen Look with thermal guard,
+ *   Om Guardian mic pre-filtering, idle auto-stop, and Gemini Cloud TTS with Android TTS fallback.
  */
 class VoiceModule(
     context: Context,
@@ -124,8 +146,19 @@ class VoiceModule(
     liveTransport: LiveAudioTransport? = null,
     liveAudioDevice: LiveAudioDevice? = null,
     private val deviceSdkInt: Int = Build.VERSION.SDK_INT,
+    private val phoneToolExecutor: NexioPhoneToolExecutor? = null,
+    private val screenJpegCapturer: (suspend () -> Result<ByteArray>)? = null,
+    private val isThermalThrottled: () -> Boolean = {
+        defaultThermalThrottledCheck(context.applicationContext, deviceSdkInt)
+    },
+    private val idleCheckIntervalMs: Long = DEFAULT_IDLE_CHECK_INTERVAL_MS,
+    private val screenLookIntervalMs: Long = DEFAULT_SCREEN_LOOK_INTERVAL_MS,
+    private val enableIdleMonitor: Boolean = enablePlatformSpeechApis,
 ) {
     private val appContext = context.applicationContext
+    private val livePrefs: SharedPreferences? = runCatching {
+        appContext.getSharedPreferences(PREFS_LIVE_NAME, Context.MODE_PRIVATE)
+    }.getOrNull()
 
     private val activeLiveTransport: LiveAudioTransport? =
         liveTransport ?: if (enablePlatformSpeechApis) GeminiLiveAudioClient() else null
@@ -137,6 +170,10 @@ class VoiceModule(
         characterModule.stopLipSyncAnimation()
         activeAudioDevice?.stopAll()
         activeLiveTransport?.disconnect()
+        if (enablePlatformSpeechApis) {
+            LiveSessionService.stop(appContext)
+            NexioMediaCaptureService.stop(appContext)
+        }
         _state.update {
             it.copy(
                 isListening = false,
@@ -144,6 +181,7 @@ class VoiceModule(
                 isSpeaking = false,
                 liveSessionActive = false,
                 liveNativeAudioActive = false,
+                screenLookActive = false,
                 sessionPhase = LiveSessionPhase.ERROR,
                 moduleError = throwable.message ?: "VoiceModule recovered from an unexpected fault.",
             )
@@ -155,30 +193,56 @@ class VoiceModule(
     private var liveConnectJob: Job? = null
     private var liveEventsJob: Job? = null
     private var liveQuotaTickerJob: Job? = null
+    private var liveIdleMonitorJob: Job? = null
+    private var screenLookJob: Job? = null
+    private var chatTtsJob: Job? = null
     private var rearmListeningJob: Job? = null
+    private val activeLiveToolJobs = mutableMapOf<String, Job>()
 
     private var speechRecognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
 
     private var consecutiveBargeInFrames = 0
     private var lastTurnInputSentAtMs = 0L
+    private var lastLiveActivityAtMs = System.currentTimeMillis()
+    private var lastOmGateEvalAtMs = 0L
     private var lastInputAmpUpdateMs = 0L
     private var lastOutputAmpUpdateMs = 0L
+    private var lastResumptionHandle: String? = null
 
     @Volatile
     private var overlayServiceOwnsLive = false
 
-    private val _state = MutableStateFlow(
-        VoiceUiState(
+    private val _state = MutableStateFlow(buildInitialState())
+    val state: StateFlow<VoiceUiState> = _state.asStateFlow()
+
+    private fun buildInitialState(): VoiceUiState {
+        val savedLiveModel = livePrefs?.getString(KEY_LIVE_MODEL_ID, "").orEmpty()
+        val savedLiveVoice = livePrefs?.getString(
+            KEY_LIVE_VOICE_NAME,
+            LiveAudioTransport.DEFAULT_WARM_FEMALE_VOICE,
+        ).orEmpty().ifBlank { LiveAudioTransport.DEFAULT_WARM_FEMALE_VOICE }
+        val savedBgLive = livePrefs?.getBoolean(KEY_BACKGROUND_LIVE_ENABLED, true) ?: true
+        val savedIdleTimeout = (livePrefs?.getInt(
+            KEY_LIVE_IDLE_TIMEOUT_MIN,
+            VoiceUiState.DEFAULT_IDLE_TIMEOUT_MINUTES,
+        ) ?: VoiceUiState.DEFAULT_IDLE_TIMEOUT_MINUTES).coerceIn(1, 60)
+        val savedBatteryDismissed = livePrefs?.getBoolean(KEY_BATTERY_OPT_DISMISSED, false) ?: false
+
+        return VoiceUiState(
             isRecognizerAvailable = if (enablePlatformSpeechApis) {
                 runCatching { SpeechRecognizer.isRecognitionAvailable(appContext) }.getOrDefault(false)
             } else {
                 false
             },
             audioFilter = audioFilterEngine.state.value,
-        ),
-    )
-    val state: StateFlow<VoiceUiState> = _state.asStateFlow()
+            selectedLiveModelId = savedLiveModel,
+            selectedLiveVoiceName = savedLiveVoice,
+            backgroundLiveEnabled = savedBgLive,
+            idleTimeoutMinutes = savedIdleTimeout,
+            batteryOptPromptDismissed = savedBatteryDismissed,
+        )
+    }
 
     init {
         scope.launch {
@@ -193,6 +257,61 @@ class VoiceModule(
                 _state.update { it.copy(outputAmplitude = amp) }
             }
         }
+    }
+
+    fun shouldKeepLiveAliveInBackground(): Boolean {
+        val current = _state.value
+        return current.liveSessionActive && (overlayServiceOwnsLive || current.backgroundLiveEnabled)
+    }
+
+    fun setMuted(muted: Boolean) {
+        if (_state.value.isMuted == muted) return
+        lastLiveActivityAtMs = System.currentTimeMillis()
+        _state.update { current ->
+            current.copy(
+                isMuted = muted,
+                inputAmplitude = if (muted) 0f else current.inputAmplitude,
+                statusNote = if (!current.liveSessionActive) {
+                    current.statusNote
+                } else if (muted) {
+                    "Microphone muted · Speaker active"
+                } else {
+                    "Live active · Speak anytime (barge-in on)"
+                },
+            )
+        }
+    }
+
+    fun toggleMute() {
+        setMuted(!_state.value.isMuted)
+    }
+
+    fun selectLiveModel(modelId: String) {
+        val clean = modelId.trim().removePrefix("models/")
+        livePrefs?.edit()?.putString(KEY_LIVE_MODEL_ID, clean)?.apply()
+        _state.update { it.copy(selectedLiveModelId = clean) }
+    }
+
+    fun selectLiveVoice(voiceName: String) {
+        val clean = voiceName.trim().ifBlank { LiveAudioTransport.DEFAULT_WARM_FEMALE_VOICE }
+        livePrefs?.edit()?.putString(KEY_LIVE_VOICE_NAME, clean)?.apply()
+        _state.update { it.copy(selectedLiveVoiceName = clean) }
+    }
+
+    fun setBackgroundLiveEnabled(enabled: Boolean) {
+        livePrefs?.edit()?.putBoolean(KEY_BACKGROUND_LIVE_ENABLED, enabled)?.apply()
+        _state.update { it.copy(backgroundLiveEnabled = enabled) }
+    }
+
+    fun setIdleTimeoutMinutes(minutes: Int) {
+        val clamped = minutes.coerceIn(1, 60)
+        livePrefs?.edit()?.putInt(KEY_LIVE_IDLE_TIMEOUT_MIN, clamped)?.apply()
+        _state.update { it.copy(idleTimeoutMinutes = clamped) }
+    }
+
+    fun dismissBatteryOptPrompt() {
+        livePrefs?.edit()?.putBoolean(KEY_BATTERY_OPT_DISMISSED, true)?.apply()
+        _state.update { it.copy(batteryOptPromptDismissed = true) }
     }
 
     fun setOverlayServiceOwnsLive(owned: Boolean) {
@@ -447,7 +566,7 @@ class VoiceModule(
      * losing conversation turns or the Gemini API connection.
      */
     fun onAppBackgrounded() {
-        if (overlayServiceOwnsLive && _state.value.liveSessionActive) {
+        if (shouldKeepLiveAliveInBackground()) {
             return
         }
         liveConnectJob?.cancel()
@@ -456,6 +575,13 @@ class VoiceModule(
         liveEventsJob = null
         liveQuotaTickerJob?.cancel()
         liveQuotaTickerJob = null
+        liveIdleMonitorJob?.cancel()
+        liveIdleMonitorJob = null
+        screenLookJob?.cancel()
+        screenLookJob = null
+        chatTtsJob?.cancel()
+        chatTtsJob = null
+        cancelAllLiveToolJobs()
         activeQueryJob?.cancel()
         activeQueryJob = null
         rearmListeningJob?.cancel()
@@ -463,6 +589,7 @@ class VoiceModule(
 
         pendingSpeakClean = null
         pendingSpeakChatId = null
+        lastResumptionHandle = null
         activeAudioDevice?.stopAll()
         activeLiveTransport?.disconnect()
         if (enablePlatformSpeechApis) {
@@ -470,6 +597,7 @@ class VoiceModule(
             runCatching { speechRecognizer?.destroy() }
             speechRecognizer = null
             runCatching { tts?.stop() }
+            LiveSessionService.stop(appContext)
             NexioMediaCaptureService.stop(appContext)
         }
         audioFilterEngine.resetSessionBuffers()
@@ -484,6 +612,10 @@ class VoiceModule(
             current.copy(
                 liveSessionActive = false,
                 liveNativeAudioActive = false,
+                screenLookActive = false,
+                screenLookThermalNote = null,
+                isMuted = false,
+                pendingToolConfirmation = null,
                 sessionPhase = LiveSessionPhase.IDLE,
                 isListening = false,
                 isThinking = false,
@@ -611,9 +743,14 @@ class VoiceModule(
         liveConnectJob?.cancel()
         liveEventsJob?.cancel()
         liveQuotaTickerJob?.cancel()
+        liveIdleMonitorJob?.cancel()
+        screenLookJob?.cancel()
+        cancelAllLiveToolJobs()
         activeQueryJob?.cancel()
         rearmListeningJob?.cancel()
         stopSpeakingInternal(resetPhase = false)
+        lastResumptionHandle = null
+        lastLiveActivityAtMs = System.currentTimeMillis()
 
         characterModule.setExpression(CharacterExpression.THINKING)
         _state.update {
@@ -621,6 +758,10 @@ class VoiceModule(
                 liveSessionActive = true,
                 liveNativeAudioActive = false,
                 liveDailyQuotaReached = false,
+                screenLookActive = false,
+                screenLookThermalNote = null,
+                isMuted = false,
+                pendingToolConfirmation = null,
                 sessionPhase = LiveSessionPhase.CONNECTING,
                 reconnectAttempt = 0,
                 isListening = false,
@@ -653,14 +794,17 @@ class VoiceModule(
                         languageLabel = snap.selectedLanguage.label,
                         userProfileContext = connectionManager.userProfileContextNote(),
                     )
-                    val candidates = connectionManager.state.value.discoveredLiveModels +
-                        LiveAudioTransport.DEFAULT_NATIVE_AUDIO_MODELS
+                    val candidates = buildCandidateLiveModels()
+                    val selectedVoice = snap.selectedLiveVoiceName
+                        .ifBlank { LiveAudioTransport.DEFAULT_WARM_FEMALE_VOICE }
 
                     val connectResult = transport.connect(
                         apiKey = apiKey,
                         candidateModels = candidates,
                         systemInstruction = systemInstruction,
-                        voiceName = LiveAudioTransport.DEFAULT_WARM_FEMALE_VOICE,
+                        voiceName = selectedVoice,
+                        resumptionHandle = lastResumptionHandle,
+                        tools = NexioPhoneToolCatalog.GEMINI_TOOLS_WRAPPER,
                     )
 
                     if (!_state.value.liveSessionActive) {
@@ -669,8 +813,19 @@ class VoiceModule(
                     }
 
                     connectResult.onSuccess { connectedModel ->
+                        lastLiveActivityAtMs = System.currentTimeMillis()
                         observeLiveTransportEvents(transport)
                         startFreeDailyQuotaTicker()
+                        startLiveIdleMonitor()
+                        if (enablePlatformSpeechApis) {
+                            val micGrantedNow = com.example.core.permissions.NexioPermissionHelper.isMicrophoneGranted(appContext)
+                            if (micGrantedNow != _state.value.hasMicPermission) {
+                                _state.update { it.copy(hasMicPermission = micGrantedNow) }
+                            }
+                            if (micGrantedNow) {
+                                LiveSessionService.start(appContext)
+                            }
+                        }
 
                         _state.update {
                             it.copy(
@@ -678,10 +833,10 @@ class VoiceModule(
                                 liveModelId = connectedModel,
                                 sessionPhase = LiveSessionPhase.LISTENING,
                                 reconnectAttempt = 0,
-                                statusNote = if (it.hasMicPermission) {
-                                    "Live active · Speak anytime (barge-in on)"
-                                } else {
-                                    "Live connected · Grant mic or type prompt"
+                                statusNote = when {
+                                    it.isMuted -> "Microphone muted · Speaker active"
+                                    it.hasMicPermission -> "Live active · Speak anytime (barge-in on)"
+                                    else -> "Live connected · Grant mic or type prompt"
                                 },
                             )
                         }
@@ -690,12 +845,41 @@ class VoiceModule(
                             startLiveMicAndSystemAudioCapture()
                         }
                     }.onFailure { err ->
-                        stopLiveSessionWithError(
-                            err.message ?: "Unable to open Gemini Live native-audio stream.",
-                        )
+                        val micGrantedNow = if (enablePlatformSpeechApis) {
+                            com.example.core.permissions.NexioPermissionHelper.isMicrophoneGranted(appContext)
+                        } else {
+                            snap.hasMicPermission
+                        }
+                        val canFallbackToStandard = enablePlatformSpeechApis &&
+                            micGrantedNow &&
+                            snap.isRecognizerAvailable &&
+                            err !is GeminiLiveAudioClient.UnauthorizedKeyException &&
+                            err !is GeminiLiveAudioClient.QuotaOrRateLimitException
+                        if (canFallbackToStandard) {
+                            lastLiveActivityAtMs = System.currentTimeMillis()
+                            startFreeDailyQuotaTicker()
+                            startLiveIdleMonitor()
+                            LiveSessionService.start(appContext)
+                            startListeningInternal(fromLiveSession = true)
+                            _state.update {
+                                it.copy(
+                                    liveNativeAudioActive = false,
+                                    statusNote = "Live audio unavailable · Using voice fallback",
+                                )
+                            }
+                        } else {
+                            stopLiveSessionWithError(
+                                err.message ?: "Unable to open Gemini Live native-audio stream.",
+                            )
+                        }
                     }
                 } else {
+                    lastLiveActivityAtMs = System.currentTimeMillis()
                     startFreeDailyQuotaTicker()
+                    startLiveIdleMonitor()
+                    if (enablePlatformSpeechApis) {
+                        LiveSessionService.start(appContext)
+                    }
                     if (snap.hasMicPermission && snap.isRecognizerAvailable && enablePlatformSpeechApis) {
                         startListeningInternal(fromLiveSession = true)
                     } else {
@@ -719,6 +903,16 @@ class VoiceModule(
         }
     }
 
+    private fun buildCandidateLiveModels(): List<String> {
+        val preferred = _state.value.selectedLiveModelId.trim().removePrefix("models/")
+        val discovered = connectionManager.state.value.discoveredLiveModels
+        return buildList {
+            if (preferred.isNotBlank()) add(preferred)
+            addAll(discovered)
+            addAll(LiveAudioTransport.DEFAULT_NATIVE_AUDIO_MODELS)
+        }.map { it.trim().removePrefix("models/") }.filter { it.isNotBlank() }.distinct()
+    }
+
     private fun observeLiveTransportEvents(transport: LiveAudioTransport) {
         liveEventsJob?.cancel()
         liveEventsJob = scope.launch {
@@ -726,6 +920,7 @@ class VoiceModule(
                 if (!_state.value.liveSessionActive) return@collect
                 when (event) {
                     is LiveServerEvent.SetupComplete -> {
+                        lastLiveActivityAtMs = System.currentTimeMillis()
                         _state.update {
                             it.copy(
                                 liveModelId = event.modelId,
@@ -734,7 +929,14 @@ class VoiceModule(
                         }
                     }
 
+                    is LiveServerEvent.SessionResumptionUpdate -> {
+                        if (event.resumable && event.handle.isNotBlank()) {
+                            lastResumptionHandle = event.handle
+                        }
+                    }
+
                     is LiveServerEvent.AudioChunk -> {
+                        lastLiveActivityAtMs = System.currentTimeMillis()
                         val firstAudioMs = if (lastTurnInputSentAtMs > 0L) {
                             (System.currentTimeMillis() - lastTurnInputSentAtMs).coerceAtLeast(1L).also {
                                 lastTurnInputSentAtMs = 0L
@@ -750,28 +952,52 @@ class VoiceModule(
                                 isThinking = false,
                                 firstAudioLatencyMs = firstAudioMs,
                                 sessionPhase = LiveSessionPhase.SPEAKING,
-                                statusNote = "NEXIO speaking · Speak anytime to interrupt",
+                                statusNote = if (it.isMuted) {
+                                    "NEXIO speaking · Mic muted"
+                                } else {
+                                    "NEXIO speaking · Speak anytime to interrupt"
+                                },
                             )
                         }
                     }
 
                     is LiveServerEvent.InputTranscript -> {
+                        lastLiveActivityAtMs = System.currentTimeMillis()
                         lastTurnInputSentAtMs = System.currentTimeMillis()
                         if (SafeContentGuard.containsExplicitOrNsfwRequest(event.text)) {
                             activeAudioDevice?.flushOutputAudio()
                         }
+                        handleVoiceScreenLookPhraseIfApplicable(event.text)
                         appendOrMergeLiveTurn(role = AiTurnRole.USER, chunkText = event.text)
                     }
 
                     is LiveServerEvent.OutputTranscript -> {
+                        lastLiveActivityAtMs = System.currentTimeMillis()
                         appendOrMergeLiveTurn(role = AiTurnRole.MODEL, chunkText = event.text)
                     }
 
+                    is LiveServerEvent.ToolCall -> {
+                        lastLiveActivityAtMs = System.currentTimeMillis()
+                        handleIncomingLiveToolCalls(transport, event.calls)
+                    }
+
+                    is LiveServerEvent.ToolCallCancellation -> {
+                        event.ids.forEach { cancelledId ->
+                            activeLiveToolJobs.remove(cancelledId)?.cancel()
+                        }
+                        val pending = _state.value.pendingToolConfirmation
+                        if (pending != null && pending.callId in event.ids) {
+                            _state.update { it.copy(pendingToolConfirmation = null) }
+                        }
+                    }
+
                     LiveServerEvent.Interrupted -> {
-                        handleBargeInFlush(reason = "Listening...")
+                        lastLiveActivityAtMs = System.currentTimeMillis()
+                        handleBargeInFlush(reason = if (_state.value.isMuted) "Mic muted" else "Listening...")
                     }
 
                     LiveServerEvent.TurnComplete -> {
+                        lastLiveActivityAtMs = System.currentTimeMillis()
                         characterModule.stopLipSyncAnimation(returnExpression = CharacterExpression.LISTENING)
                         _state.update {
                             it.copy(
@@ -779,23 +1005,30 @@ class VoiceModule(
                                 isThinking = false,
                                 outputAmplitude = 0f,
                                 sessionPhase = LiveSessionPhase.LISTENING,
-                                statusNote = "Listening...",
+                                statusNote = if (it.isMuted) "Microphone muted · Speaker active" else "Listening...",
                             )
                         }
                     }
 
                     is LiveServerEvent.Error -> {
-                        activeAudioDevice?.flushOutputAudio()
-                        characterModule.setExpression(CharacterExpression.ALERT)
-                        _state.update {
-                            it.copy(
-                                isSpeaking = false,
-                                isThinking = false,
-                                outputAmplitude = 0f,
-                                moduleError = event.message,
-                                sessionPhase = LiveSessionPhase.ERROR,
-                                statusNote = event.message,
-                            )
+                        if (event.isQuotaOrRateLimit || !event.retryable) {
+                            stopLiveSessionWithError(event.message)
+                        } else {
+                            screenLookJob?.cancel()
+                            screenLookJob = null
+                            activeAudioDevice?.flushOutputAudio()
+                            characterModule.setExpression(CharacterExpression.ALERT)
+                            _state.update {
+                                it.copy(
+                                    isSpeaking = false,
+                                    isThinking = false,
+                                    screenLookActive = false,
+                                    outputAmplitude = 0f,
+                                    moduleError = event.message,
+                                    sessionPhase = LiveSessionPhase.ERROR,
+                                    statusNote = event.message,
+                                )
+                            }
                         }
                     }
 
@@ -807,6 +1040,239 @@ class VoiceModule(
                 }
             }
         }
+    }
+
+    private fun handleVoiceScreenLookPhraseIfApplicable(transcript: String) {
+        val lower = transcript.lowercase(Locale.ROOT)
+        if (_state.value.screenLookActive &&
+            (lower.contains("stop looking") || lower.contains("stop screen look") || lower.contains("close screen look"))
+        ) {
+            stopScreenLook(reason = "Screen Look stopped.")
+            return
+        }
+        if (!_state.value.screenLookActive &&
+            (lower.contains("look at my screen") || lower.contains("check my screen") || lower.contains("see my screen"))
+        ) {
+            startScreenLook()
+        }
+    }
+
+    private fun handleIncomingLiveToolCalls(
+        transport: LiveAudioTransport,
+        calls: List<LiveFunctionCall>,
+    ) {
+        calls.forEach { call ->
+            activeLiveToolJobs[call.id]?.cancel()
+            activeLiveToolJobs[call.id] = scope.launch {
+                try {
+                    val executor = phoneToolExecutor
+                    if (executor == null) {
+                        transport.sendToolResponse(
+                            listOf(
+                                LiveToolResponse(
+                                    id = call.id,
+                                    name = call.name,
+                                    response = mapOf("ok" to false, "message" to "Phone actions are unavailable."),
+                                ),
+                            ),
+                        )
+                        return@launch
+                    }
+
+                    val res = executor.execute(
+                        callId = call.id,
+                        toolName = call.name,
+                        args = call.args,
+                        fromLiveSession = true,
+                    )
+
+                    val toggleScreenLook = res.screenLookToggleRequest
+                    if (toggleScreenLook != null) {
+                        val payload = if (toggleScreenLook) {
+                            val started = startScreenLook()
+                            val msg = if (started) {
+                                "Screen Look started — I can view your screen every few seconds."
+                            } else {
+                                _state.value.statusNote
+                            }
+                            mapOf("ok" to started, "message" to msg)
+                        } else {
+                            stopScreenLook(reason = "Screen Look stopped.")
+                            mapOf("ok" to true, "message" to "Screen Look stopped.")
+                        }
+                        transport.sendToolResponse(listOf(LiveToolResponse(call.id, call.name, payload)))
+                        return@launch
+                    }
+
+                    val pendingConfirm = res.requiresConfirmation
+                    if (pendingConfirm != null) {
+                        _state.update {
+                            it.copy(
+                                pendingToolConfirmation = pendingConfirm,
+                                statusNote = "Confirm action: ${pendingConfirm.title}",
+                            )
+                        }
+                        transport.sendToolResponse(
+                            listOf(
+                                LiveToolResponse(
+                                    id = call.id,
+                                    name = call.name,
+                                    response = mapOf(
+                                        "ok" to false,
+                                        "needsUserConfirmation" to true,
+                                        "message" to "Showing a confirmation button on screen for: ${pendingConfirm.title}. Ask the user to tap Confirm.",
+                                    ),
+                                ),
+                            ),
+                        )
+                        return@launch
+                    }
+
+                    _state.update { it.copy(statusNote = res.message) }
+                    transport.sendToolResponse(
+                        listOf(
+                            LiveToolResponse(
+                                id = call.id,
+                                name = call.name,
+                                response = mapOf(
+                                    "ok" to res.success,
+                                    "message" to res.message,
+                                ),
+                            ),
+                        ),
+                    )
+                } finally {
+                    activeLiveToolJobs.remove(call.id)
+                }
+            }
+        }
+    }
+
+    fun confirmPendingToolAction(confirmed: Boolean) {
+        val pending = _state.value.pendingToolConfirmation ?: return
+        _state.update { it.copy(pendingToolConfirmation = null) }
+        if (!confirmed) {
+            _state.update { it.copy(statusNote = "Cancelled ${pending.title}.") }
+            return
+        }
+        val executor = phoneToolExecutor ?: return
+        scope.launch {
+            val res = executor.execute(
+                callId = pending.callId,
+                toolName = pending.toolName,
+                args = pending.args,
+                fromLiveSession = pending.fromLiveSession,
+                bypassConfirmation = true,
+            )
+            _state.update { it.copy(statusNote = res.message) }
+        }
+    }
+
+    fun startScreenLook(): Boolean {
+        if (entitlementManager?.hasAccess(FeatureGate.SCREEN_READING) == false) {
+            _state.update {
+                it.copy(
+                    screenLookActive = false,
+                    statusNote = "Screen Look is a Pro feature. Enter code in Settings or Voice.",
+                )
+            }
+            return false
+        }
+        if (AccessibilityBridge.isPaused()) {
+            _state.update {
+                it.copy(
+                    screenLookActive = false,
+                    statusNote = "Emergency Stop is active. Resume Screen Assistant in Tasks first.",
+                )
+            }
+            return false
+        }
+        if (screenJpegCapturer == null && !AccessibilityBridge.isServiceConnected()) {
+            _state.update {
+                it.copy(
+                    screenLookActive = false,
+                    statusNote = "Enable NEXIO Screen Assistant in Settings > Permissions for Screen Look.",
+                )
+            }
+            return false
+        }
+        if (screenJpegCapturer == null && deviceSdkInt < Build.VERSION_CODES.R) {
+            _state.update {
+                it.copy(
+                    screenLookActive = false,
+                    statusNote = "Screen Look requires Android 11 or newer.",
+                )
+            }
+            return false
+        }
+        val snap = _state.value
+        val transport = activeLiveTransport
+        if (!snap.liveSessionActive || !snap.liveNativeAudioActive || transport == null || !transport.isConnected) {
+            _state.update {
+                it.copy(
+                    screenLookActive = false,
+                    statusNote = "Start Live voice first before turning on Screen Look.",
+                )
+            }
+            return false
+        }
+        if (snap.screenLookActive && screenLookJob?.isActive == true) {
+            return true
+        }
+
+        _state.update {
+            it.copy(
+                screenLookActive = true,
+                screenLookThermalNote = null,
+                statusNote = "Screen Look active · Say \"stop looking\" anytime",
+            )
+        }
+        screenLookJob?.cancel()
+        screenLookJob = scope.launch {
+            while (isActive && _state.value.liveSessionActive && _state.value.screenLookActive) {
+                if (AccessibilityBridge.isPaused()) {
+                    stopScreenLook("Screen Look stopped (Emergency Stop).")
+                    break
+                }
+                if (isThermalThrottled()) {
+                    stopScreenLook(
+                        reason = "Screen Look paused because your phone is getting warm.",
+                        thermalNote = "Paused automatically to protect battery & thermals.",
+                    )
+                    break
+                }
+                val captureResult = screenJpegCapturer?.invoke()
+                    ?: AccessibilityBridge.captureScreenJpegSuspend(maxDimensionPx = 768, quality = 72)
+                captureResult.onSuccess { jpegBytes ->
+                    if (_state.value.liveSessionActive && _state.value.screenLookActive && transport.isConnected) {
+                        transport.sendVideoFrame(jpegBytes)
+                        lastLiveActivityAtMs = System.currentTimeMillis()
+                    }
+                }
+                delay(screenLookIntervalMs)
+            }
+        }
+        return true
+    }
+
+    fun stopScreenLook(
+        reason: String = "Screen Look stopped.",
+        thermalNote: String? = null,
+    ) {
+        screenLookJob?.cancel()
+        screenLookJob = null
+        _state.update { current ->
+            current.copy(
+                screenLookActive = false,
+                screenLookThermalNote = thermalNote,
+                statusNote = if (current.liveSessionActive) reason else current.statusNote,
+            )
+        }
+    }
+
+    private fun cancelAllLiveToolJobs() {
+        activeLiveToolJobs.values.forEach { it.cancel() }
+        activeLiveToolJobs.clear()
     }
 
     private fun attemptLiveTransportReconnect(
@@ -843,16 +1309,20 @@ class VoiceModule(
                     languageLabel = _state.value.selectedLanguage.label,
                     userProfileContext = connectionManager.userProfileContextNote(),
                 )
-                val candidates = connectionManager.state.value.discoveredLiveModels +
-                    LiveAudioTransport.DEFAULT_NATIVE_AUDIO_MODELS
+                val candidates = buildCandidateLiveModels()
+                val selectedVoice = _state.value.selectedLiveVoiceName
+                    .ifBlank { LiveAudioTransport.DEFAULT_WARM_FEMALE_VOICE }
 
                 val reconnected = transport.connect(
                     apiKey = apiKey,
                     candidateModels = candidates,
                     systemInstruction = systemInstruction,
-                    voiceName = LiveAudioTransport.DEFAULT_WARM_FEMALE_VOICE,
+                    voiceName = selectedVoice,
+                    resumptionHandle = lastResumptionHandle,
+                    tools = NexioPhoneToolCatalog.GEMINI_TOOLS_WRAPPER,
                 )
                 if (reconnected.isSuccess && _state.value.liveSessionActive) {
+                    lastLiveActivityAtMs = System.currentTimeMillis()
                     observeLiveTransportEvents(transport)
                     _state.update {
                         it.copy(
@@ -860,13 +1330,21 @@ class VoiceModule(
                             liveModelId = reconnected.getOrDefault(it.liveModelId),
                             sessionPhase = LiveSessionPhase.LISTENING,
                             reconnectAttempt = 0,
-                            statusNote = "Reconnected · Listening",
+                            statusNote = if (it.isMuted) "Reconnected · Mic muted" else "Reconnected · Listening",
                         )
                     }
                     if (_state.value.hasMicPermission && !_state.value.isListening) {
                         startLiveMicAndSystemAudioCapture()
                     }
                     return@launch
+                } else {
+                    val err = reconnected.exceptionOrNull()
+                    if (err is GeminiLiveAudioClient.QuotaOrRateLimitException ||
+                        err is GeminiLiveAudioClient.UnauthorizedKeyException
+                    ) {
+                        stopLiveSessionWithError(err.message ?: "Live reconnect stopped.")
+                        return@launch
+                    }
                 }
             }
             stopLiveSessionWithError(closeReason.ifBlank { "Live connection dropped. Tap Start Live to retry." })
@@ -900,29 +1378,76 @@ class VoiceModule(
     }
 
     private fun startLiveMicAndSystemAudioCapture() {
+        if (enablePlatformSpeechApis &&
+            !com.example.core.permissions.NexioPermissionHelper.isMicrophoneGranted(appContext)
+        ) {
+            _state.update {
+                it.copy(
+                    hasMicPermission = false,
+                    isListening = false,
+                    statusNote = "Microphone permission was revoked. Grant mic access to resume Live voice.",
+                )
+            }
+            return
+        }
         val useSystemAudio = _state.value.systemAudioCaptureEnabled &&
             (entitlementManager?.hasAccess(FeatureGate.VIDEO_SYSTEM_AUDIO) != false) &&
             MediaCaptureConsentHolder.hasConsent()
 
-        if (useSystemAudio) {
-            NexioMediaCaptureService.start(appContext)
+        if (useSystemAudio && enablePlatformSpeechApis) {
+            NexioMediaCaptureService.start(appContext).onFailure {
+                _state.update {
+                    it.copy(
+                        systemAudioCaptureEnabled = false,
+                        statusNote = "System audio capture unavailable. Continuing with mic only.",
+                    )
+                }
+            }
         }
 
         consecutiveBargeInFrames = 0
+        lastOmGateEvalAtMs = 0L
         activeAudioDevice?.startCapture(
             useSystemAudioCapture = useSystemAudio,
             onPcmChunk = { pcmBytes, rmsEnergy ->
-                if (!_state.value.liveSessionActive || !_state.value.liveNativeAudioActive) return@startCapture
+                val snap = _state.value
+                if (!snap.liveSessionActive || !snap.liveNativeAudioActive) return@startCapture
+
+                if (snap.isMuted) {
+                    consecutiveBargeInFrames = 0
+                    if (snap.inputAmplitude != 0f) {
+                        _state.update { it.copy(inputAmplitude = 0f) }
+                    }
+                    return@startCapture
+                }
 
                 val nowMs = System.currentTimeMillis()
+                if (rmsEnergy >= LIVE_VOICED_ACTIVITY_RMS) {
+                    lastLiveActivityAtMs = nowMs
+                }
                 if (nowMs - lastInputAmpUpdateMs >= 32L) {
                     lastInputAmpUpdateMs = nowMs
                     val normalizedAmp = (rmsEnergy / 6_500f).coerceIn(0f, 1f)
                     _state.update { it.copy(inputAmplitude = normalizedAmp) }
                 }
 
+                // Om Guardian pre-filter: gate voiced frames against enrolled owner voiceprint before streaming upstream
+                val om = ownerVoiceModule
+                if (om != null && om.state.value.guardianEnabled && om.state.value.isProfileEnrolled) {
+                    if (rmsEnergy >= LIVE_VOICED_ACTIVITY_RMS && nowMs - lastOmGateEvalAtMs >= OM_GATE_EVAL_INTERVAL_MS) {
+                        lastOmGateEvalAtMs = nowMs
+                        val eval = om.evaluateFrame(pcm16BytesToShorts(pcmBytes))
+                        if (!eval.passed) {
+                            consecutiveBargeInFrames = 0
+                            return@startCapture
+                        }
+                    } else if (rmsEnergy >= LIVE_VOICED_ACTIVITY_RMS && !om.shouldAllowSpokenPrompt()) {
+                        return@startCapture
+                    }
+                }
+
                 // Fast local barge-in: if user starts speaking clearly while NEXIO is talking, flush audio immediately
-                if (_state.value.isSpeaking) {
+                if (snap.isSpeaking) {
                     if (rmsEnergy >= LOCAL_BARGE_IN_RMS_THRESHOLD) {
                         consecutiveBargeInFrames++
                         if (consecutiveBargeInFrames >= LOCAL_BARGE_IN_FRAMES_REQUIRED) {
@@ -953,6 +1478,14 @@ class VoiceModule(
                 sessionPhase = if (it.isSpeaking) LiveSessionPhase.SPEAKING else LiveSessionPhase.LISTENING,
             )
         }
+    }
+
+    private fun pcm16BytesToShorts(bytes: ByteArray): ShortArray {
+        val count = bytes.size / 2
+        if (count <= 0) return ShortArray(0)
+        val shorts = ShortArray(count)
+        ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(shorts)
+        return shorts
     }
 
     private fun handleBargeInFlush(reason: String) {
@@ -993,14 +1526,53 @@ class VoiceModule(
         }
     }
 
+    private fun startLiveIdleMonitor() {
+        liveIdleMonitorJob?.cancel()
+        if (!enableIdleMonitor) return
+        liveIdleMonitorJob = scope.launch {
+            var lastSeenActivityAt = lastLiveActivityAtMs
+            var idleAccumulatedMs = 0L
+            while (isActive && _state.value.liveSessionActive) {
+                delay(idleCheckIntervalMs)
+                val snap = _state.value
+                if (!snap.liveSessionActive) break
+                val latestActivity = lastLiveActivityAtMs
+                if (latestActivity != lastSeenActivityAt) {
+                    lastSeenActivityAt = latestActivity
+                    idleAccumulatedMs = 0L
+                } else {
+                    idleAccumulatedMs += idleCheckIntervalMs
+                }
+                val timeoutMs = snap.idleTimeoutMinutes * 60_000L
+                val wallIdleMs = System.currentTimeMillis() - latestActivity
+                if ((idleAccumulatedMs >= timeoutMs || wallIdleMs >= timeoutMs) && !snap.isSpeaking && !snap.isThinking) {
+                    stopLiveSession()
+                    _state.update {
+                        it.copy(
+                            statusNote = "Live stopped after ${snap.idleTimeoutMinutes}m idle to save battery.",
+                        )
+                    }
+                    break
+                }
+            }
+        }
+    }
+
     private fun stopLiveSessionWithError(message: String) {
         liveEventsJob?.cancel()
         liveEventsJob = null
         liveQuotaTickerJob?.cancel()
         liveQuotaTickerJob = null
+        liveIdleMonitorJob?.cancel()
+        liveIdleMonitorJob = null
+        screenLookJob?.cancel()
+        screenLookJob = null
+        cancelAllLiveToolJobs()
+        lastResumptionHandle = null
         activeAudioDevice?.stopAll()
         activeLiveTransport?.disconnect()
         if (enablePlatformSpeechApis) {
+            LiveSessionService.stop(appContext)
             NexioMediaCaptureService.stop(appContext)
         }
         characterModule.stopLipSyncAnimation(returnExpression = CharacterExpression.ALERT)
@@ -1008,6 +1580,9 @@ class VoiceModule(
             it.copy(
                 liveSessionActive = false,
                 liveNativeAudioActive = false,
+                screenLookActive = false,
+                isMuted = false,
+                pendingToolConfirmation = null,
                 isListening = false,
                 isThinking = false,
                 isSpeaking = false,
@@ -1047,7 +1622,7 @@ class VoiceModule(
                     isSpeaking = false,
                     reconnectAttempt = 0,
                     sessionPhase = LiveSessionPhase.LISTENING,
-                    statusNote = "Interrupted. Listening...",
+                    statusNote = if (it.isMuted) "Interrupted · Mic muted" else "Interrupted. Listening...",
                 )
             }
             if (current.liveNativeAudioActive) {
@@ -1080,15 +1655,22 @@ class VoiceModule(
         liveEventsJob = null
         liveQuotaTickerJob?.cancel()
         liveQuotaTickerJob = null
+        liveIdleMonitorJob?.cancel()
+        liveIdleMonitorJob = null
+        screenLookJob?.cancel()
+        screenLookJob = null
+        cancelAllLiveToolJobs()
         activeQueryJob?.cancel()
         activeQueryJob = null
         rearmListeningJob?.cancel()
         rearmListeningJob = null
+        lastResumptionHandle = null
 
         activeAudioDevice?.stopAll()
         activeLiveTransport?.disconnect()
         if (enablePlatformSpeechApis) {
             runCatching { speechRecognizer?.cancel() }
+            LiveSessionService.stop(appContext)
             NexioMediaCaptureService.stop(appContext)
         }
         audioFilterEngine.resetSessionBuffers()
@@ -1099,6 +1681,10 @@ class VoiceModule(
             it.copy(
                 liveSessionActive = false,
                 liveNativeAudioActive = false,
+                screenLookActive = false,
+                screenLookThermalNote = null,
+                isMuted = false,
+                pendingToolConfirmation = null,
                 sessionPhase = LiveSessionPhase.IDLE,
                 isListening = false,
                 isThinking = false,
@@ -1133,9 +1719,15 @@ class VoiceModule(
 
     private fun startListeningInternal(fromLiveSession: Boolean) {
         if (_state.value.isListening) return
-        if (!_state.value.hasMicPermission) {
+        val hasMicNow = if (enablePlatformSpeechApis) {
+            com.example.core.permissions.NexioPermissionHelper.isMicrophoneGranted(appContext)
+        } else {
+            _state.value.hasMicPermission
+        }
+        if (!hasMicNow) {
             _state.update {
                 it.copy(
+                    hasMicPermission = false,
                     sessionPhase = if (fromLiveSession) LiveSessionPhase.LISTENING else LiveSessionPhase.IDLE,
                     statusNote = "Microphone permission is required before starting voice input.",
                 )
@@ -1525,6 +2117,57 @@ class VoiceModule(
     }
 
     private fun speakTextInternal(clean: String, fromChatMessageId: String?) {
+        chatTtsJob?.cancel()
+        chatTtsJob = null
+        activeAudioDevice?.stopOneShotPcm()
+
+        val canTryCloudTts = fromChatMessageId != null &&
+            !_state.value.liveSessionActive &&
+            activeAudioDevice != null &&
+            !connectionManager.currentApiKeyOrNull().isNullOrBlank() &&
+            connectionManager.state.value.isNetworkAvailable &&
+            (enablePlatformSpeechApis || activeAudioDevice !is AndroidLiveAudioDevice)
+
+        if (canTryCloudTts) {
+            _state.update {
+                it.copy(
+                    isSpeaking = true,
+                    activeChatMessageIdSpeaking = fromChatMessageId,
+                    statusNote = "Preparing natural voice...",
+                )
+            }
+            chatTtsJob = scope.launch {
+                val voiceName = _state.value.selectedLiveVoiceName
+                    .ifBlank { LiveAudioTransport.DEFAULT_WARM_FEMALE_VOICE }
+                when (val ttsRes = connectionManager.synthesizeSpeech(clean, voiceName)) {
+                    is AiTtsResult.Success -> {
+                        if (_state.value.activeChatMessageIdSpeaking != fromChatMessageId) return@launch
+                        characterModule.startLipSyncAnimation()
+                        activeAudioDevice.playOneShotPcm(
+                            pcmBytes = ttsRes.pcmBytes,
+                            sampleRateHz = ttsRes.sampleRateHz,
+                        ) { completedCleanly ->
+                            scope.launch {
+                                if (_state.value.activeChatMessageIdSpeaking == fromChatMessageId) {
+                                    handleSpeechPlaybackFinished(completedCleanly)
+                                }
+                            }
+                        }
+                    }
+                    is AiTtsResult.Failure -> {
+                        if (_state.value.activeChatMessageIdSpeaking == fromChatMessageId) {
+                            speakViaAndroidTts(clean, fromChatMessageId)
+                        }
+                    }
+                }
+            }
+            return
+        }
+
+        speakViaAndroidTts(clean, fromChatMessageId)
+    }
+
+    private fun speakViaAndroidTts(clean: String, fromChatMessageId: String?) {
         if (enablePlatformSpeechApis && !_state.value.ttsReady) {
             pendingSpeakClean = clean
             pendingSpeakChatId = fromChatMessageId
@@ -1582,8 +2225,11 @@ class VoiceModule(
     }
 
     private fun stopSpeakingInternal(resetPhase: Boolean) {
+        chatTtsJob?.cancel()
+        chatTtsJob = null
         pendingSpeakClean = null
         pendingSpeakChatId = null
+        activeAudioDevice?.stopOneShotPcm()
         if (enablePlatformSpeechApis) {
             runCatching { tts?.stop() }
         }
@@ -1699,10 +2345,18 @@ class VoiceModule(
         liveEventsJob = null
         liveQuotaTickerJob?.cancel()
         liveQuotaTickerJob = null
+        liveIdleMonitorJob?.cancel()
+        liveIdleMonitorJob = null
+        screenLookJob?.cancel()
+        screenLookJob = null
+        chatTtsJob?.cancel()
+        chatTtsJob = null
+        cancelAllLiveToolJobs()
         activeQueryJob?.cancel()
         activeQueryJob = null
         rearmListeningJob?.cancel()
         rearmListeningJob = null
+        lastResumptionHandle = null
         activeAudioDevice?.stopAll()
         activeLiveTransport?.disconnect()
         if (enablePlatformSpeechApis) {
@@ -1710,6 +2364,7 @@ class VoiceModule(
             runCatching { speechRecognizer?.destroy() }
             runCatching { tts?.stop() }
             runCatching { tts?.shutdown() }
+            LiveSessionService.stop(appContext)
             NexioMediaCaptureService.stop(appContext)
         }
         speechRecognizer = null
@@ -1723,6 +2378,9 @@ class VoiceModule(
                 isListening = false,
                 isThinking = false,
                 isSpeaking = false,
+                isMuted = false,
+                screenLookActive = false,
+                pendingToolConfirmation = null,
                 activeChatMessageIdSpeaking = null,
                 liveSessionActive = false,
                 liveNativeAudioActive = false,
@@ -1733,7 +2391,26 @@ class VoiceModule(
     }
 
     private companion object {
+        const val PREFS_LIVE_NAME = "nexio_live_prefs"
+        const val KEY_LIVE_MODEL_ID = "live_selected_model_id"
+        const val KEY_LIVE_VOICE_NAME = "live_selected_voice_name"
+        const val KEY_BACKGROUND_LIVE_ENABLED = "live_background_enabled"
+        const val KEY_LIVE_IDLE_TIMEOUT_MIN = "live_idle_timeout_minutes"
+        const val KEY_BATTERY_OPT_DISMISSED = "live_battery_opt_dismissed"
+
         const val LOCAL_BARGE_IN_RMS_THRESHOLD = 1_450f
         const val LOCAL_BARGE_IN_FRAMES_REQUIRED = 3
+        const val LIVE_VOICED_ACTIVITY_RMS = 450f
+        const val OM_GATE_EVAL_INTERVAL_MS = 160L
+        const val DEFAULT_IDLE_CHECK_INTERVAL_MS = 15_000L
+        const val DEFAULT_SCREEN_LOOK_INTERVAL_MS = 2_500L
+
+        fun defaultThermalThrottledCheck(context: Context, sdkInt: Int): Boolean {
+            if (sdkInt < Build.VERSION_CODES.Q || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
+            val pm = runCatching { context.getSystemService(Context.POWER_SERVICE) as? PowerManager }.getOrNull()
+                ?: return false
+            val status = runCatching { pm.currentThermalStatus }.getOrDefault(PowerManager.THERMAL_STATUS_NONE)
+            return status >= PowerManager.THERMAL_STATUS_MODERATE
+        }
     }
 }

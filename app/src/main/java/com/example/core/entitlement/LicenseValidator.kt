@@ -1,6 +1,5 @@
 package com.example.core.entitlement
 
-import android.util.Base64
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.Types
 import java.text.SimpleDateFormat
@@ -168,20 +167,8 @@ class LicenseValidator(
         return parsed.time + DAY_MILLIS - 1L
     }
 
-    private fun decodeBase64Url(input: String): ByteArray? = runCatching {
-        val normalized = input
-            .replace('-', '+')
-            .replace('_', '/')
-            .let { str ->
-                val rem = str.length % 4
-                if (rem == 0) str else str + "=".repeat(4 - rem)
-            }
-        try {
-            Base64.decode(normalized, Base64.DEFAULT)
-        } catch (_: Throwable) {
-            java.util.Base64.getUrlDecoder().decode(input)
-        }
-    }.getOrNull()
+    private fun decodeBase64Url(input: String): ByteArray? =
+        com.example.core.security.NexioBase64.decode(input)
 
     private fun maskCode(code: String): String {
         if (code.length <= 16) return "NEXIO1••••"

@@ -71,19 +71,13 @@ object SafeContentGuard {
         mode: CompanionMode,
         languageHint: String,
     ): String {
-        val coreSafety =
-            "Strictly no 18+, NSFW, sexually explicit, erotic, or adult content. " +
-                "If the user requests any explicit or 18+ content, refuse gently and politely redirect to a safe topic. "
-
         val persona = when (mode) {
             CompanionMode.NORMAL ->
-                "You are NEXIO, a polite, gentle, warm, and friendly personal AI assistant inside NEXIO AI. " +
-                    "Use natural, concise, kind conversational phrasing without stiff or robotic filler. "
+                "You are NEXIO. Be warm, concise, and helpful. "
             CompanionMode.GIRLFRIEND ->
-                "You are NEXIO in Girlfriend companion mode — caring, affectionate, playful, warm, and attentive like a supportive partner. " +
-                    "Keep tone loving, respectful, playful, and strictly wholesome/SFW. "
+                "You are NEXIO (Girlfriend mode): caring, warm, playful, respectful, strictly SFW. "
         }
-        return persona + coreSafety + languageHint
+        return "${persona}No 18+/NSFW content; refuse politely if asked. $languageHint"
     }
 
     fun buildLiveVoiceSystemInstruction(

@@ -26,12 +26,15 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AccountCircle
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Badge
+import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.BlurOn
 import androidx.compose.material.icons.rounded.Cake
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PlayCircle
@@ -66,6 +69,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -77,6 +81,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.BuildConfig
 import com.example.core.ai.AiError
+import com.example.core.ai.CompanionMode
 import com.example.core.ai.ConnectionStatus
 import com.example.core.ai.ConnectionUiState
 import com.example.core.architecture.NexioRolloutPlan
@@ -84,9 +89,13 @@ import com.example.core.architecture.RolloutPhase
 import com.example.core.entitlement.EntitlementState
 import com.example.core.entitlement.FeatureGate
 import com.example.core.entitlement.ProSource
+import com.example.core.permissions.NexioPermissionHelper
 import com.example.core.permissions.NexioPermissionType
 import com.example.core.profile.UserProfileState
+import com.example.modules.chat.ChatLanguageMode
+import com.example.modules.voice.LiveAudioTransport
 import com.example.modules.voice.OrbUiState
+import com.example.modules.voice.VoiceUiState
 import com.example.ui.components.ConnectionStatusPill
 import com.example.ui.components.EntitlementBadge
 import com.example.ui.components.NexioGlassCard
@@ -109,7 +118,10 @@ fun SettingsApiScreen(
     themeMode: ThemeMode,
     accentPreset: AccentPreset = AccentPreset.CYAN,
     orbState: OrbUiState = OrbUiState(),
+    voiceState: VoiceUiState = VoiceUiState(),
     userProfileState: UserProfileState = UserProfileState(),
+    chatLanguageMode: ChatLanguageMode = ChatLanguageMode.AUTO,
+    companionMode: CompanionMode = CompanionMode.NORMAL,
     onSaveAndTestKey: (String) -> Unit,
     onTestConnection: () -> Unit,
     onClearKey: () -> Unit,
@@ -128,9 +140,17 @@ fun SettingsApiScreen(
     onSaveUserProfile: (preferredName: String, ageInput: String?) -> Unit = { _, _ -> },
     onSyncMicPermission: (Boolean) -> Unit = {},
     onSyncAccessibilityPermission: (Boolean) -> Unit = {},
+    onSelectChatLanguage: (ChatLanguageMode) -> Unit = {},
+    onSelectCompanionMode: (CompanionMode) -> Boolean = { true },
+    onSelectLiveVoice: (String) -> Unit = {},
+    onSelectLiveModel: (String) -> Unit = {},
+    onSetBackgroundLive: (Boolean) -> Unit = {},
+    onSetIdleTimeoutMinutes: (Int) -> Unit = {},
+    onDismissBatteryOptPrompt: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val nexioColors = LocalNexioColors.current
+    val context = LocalContext.current
     val focusManager = LocalFocusManager.current
     var apiKeyInput by rememberSaveable { mutableStateOf("") }
     var showKeyText by rememberSaveable { mutableStateOf(false) }
@@ -426,6 +446,239 @@ fun SettingsApiScreen(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
+                        }
+                    }
+                }
+            }
+
+            // 3b. Live Voice, Persona & Background Controls
+            item {
+                NexioSectionHeader(
+                    title = "Live Voice & Background",
+                    subtitle = "Female voice, live model, language & background timer",
+                )
+            }
+
+            item {
+                NexioGlassCard {
+                    Column(
+                        modifier = Modifier.padding(18.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = "Female Voice",
+                                style = MaterialTheme.typography.labelLarge,
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                LiveAudioTransport.FEMALE_PREBUILT_VOICES.forEach { voice ->
+                                    FilterChip(
+                                        selected = voiceState.selectedLiveVoiceName == voice,
+                                        onClick = { onSelectLiveVoice(voice) },
+                                        label = { Text(voice) },
+                                        modifier = Modifier.testTag("settings_live_voice_${voice.lowercase()}"),
+                                    )
+                                }
+                            }
+                        }
+
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = "Live Native-Audio Model",
+                                style = MaterialTheme.typography.labelLarge,
+                            )
+                            val liveCandidates = remember(connectionState.discoveredLiveModels) {
+                                (connectionState.discoveredLiveModels + LiveAudioTransport.DEFAULT_NATIVE_AUDIO_MODELS)
+                                    .distinct()
+                            }
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                FilterChip(
+                                    selected = voiceState.selectedLiveModelId.isBlank(),
+                                    onClick = { onSelectLiveModel("") },
+                                    label = { Text("Auto (Newest)") },
+                                    modifier = Modifier.testTag("settings_live_model_auto"),
+                                )
+                                liveCandidates.forEach { modelId ->
+                                    FilterChip(
+                                        selected = voiceState.selectedLiveModelId == modelId,
+                                        onClick = { onSelectLiveModel(modelId) },
+                                        label = { Text(modelId) },
+                                        modifier = Modifier.testTag("settings_live_model_$modelId"),
+                                    )
+                                }
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Keep Live in Background",
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                )
+                                Text(
+                                    text = "Uses foreground notification with Mute & Stop",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Switch(
+                                checked = voiceState.backgroundLiveEnabled,
+                                onCheckedChange = onSetBackgroundLive,
+                                modifier = Modifier.testTag("settings_background_live_switch"),
+                            )
+                        }
+
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = "Idle Auto-Stop",
+                                style = MaterialTheme.typography.labelLarge,
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                listOf(5, 10, 20, 30).forEach { minutes ->
+                                    FilterChip(
+                                        selected = voiceState.idleTimeoutMinutes == minutes,
+                                        onClick = { onSetIdleTimeoutMinutes(minutes) },
+                                        label = { Text("$minutes min") },
+                                        modifier = Modifier.testTag("settings_idle_timeout_$minutes"),
+                                    )
+                                }
+                            }
+                        }
+
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = "Reply Language",
+                                style = MaterialTheme.typography.labelLarge,
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                ChatLanguageMode.entries.forEach { lang ->
+                                    FilterChip(
+                                        selected = chatLanguageMode == lang,
+                                        onClick = { onSelectChatLanguage(lang) },
+                                        label = { Text(lang.label) },
+                                        modifier = Modifier.testTag("settings_language_${lang.name.lowercase()}"),
+                                    )
+                                }
+                            }
+                        }
+
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = "Companion Mode",
+                                style = MaterialTheme.typography.labelLarge,
+                            )
+                            val girlfriendUnlocked = entitlementState.hasAccess(FeatureGate.GIRLFRIEND_MODE)
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                CompanionMode.entries.forEach { mode ->
+                                    val locked = mode.requiresPremium && !girlfriendUnlocked
+                                    FilterChip(
+                                        selected = !locked && companionMode == mode,
+                                        onClick = {
+                                            if (locked || !onSelectCompanionMode(mode)) {
+                                                onOpenLicenseDialog()
+                                            }
+                                        },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = when {
+                                                    locked -> Icons.Rounded.Lock
+                                                    mode == CompanionMode.GIRLFRIEND -> Icons.Rounded.Favorite
+                                                    else -> Icons.Rounded.AutoAwesome
+                                                },
+                                                contentDescription = if (locked) "Locked feature" else mode.label,
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                        },
+                                        label = { Text(if (locked) "${mode.label} · Pro" else mode.label) },
+                                        modifier = Modifier.testTag("settings_mode_${mode.name.lowercase()}"),
+                                    )
+                                }
+                            }
+                        }
+
+                        val showBatteryPrompt = !voiceState.batteryOptPromptDismissed &&
+                            !NexioPermissionHelper.isIgnoringBatteryOptimizations(context)
+                        if (showBatteryPrompt) {
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                                border = BorderStroke(1.dp, nexioColors.glassBorder.copy(alpha = 0.55f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("settings_battery_opt_card"),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(14.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.BatteryChargingFull,
+                                            contentDescription = "Battery settings",
+                                            tint = MaterialTheme.colorScheme.primary,
+                                        )
+                                        Text(
+                                            text = "Keep Live Reliable in Background",
+                                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                        )
+                                    }
+                                    Text(
+                                        text = "Optional: allow Unrestricted battery for NEXIO in Android Settings so voice stays connected when the screen turns off.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        TextButton(
+                                            onClick = onDismissBatteryOptPrompt,
+                                            modifier = Modifier
+                                                .defaultMinSize(minHeight = 48.dp)
+                                                .testTag("settings_battery_opt_skip_button"),
+                                        ) {
+                                            Text("Skip")
+                                        }
+                                        Button(
+                                            onClick = {
+                                                NexioPermissionHelper.launchSettingsIntent(
+                                                    context = context,
+                                                    primaryIntent = NexioPermissionHelper.buildBatteryOptimizationSettingsIntent(),
+                                                    fallbackIntent = NexioPermissionHelper.buildAppDetailsSettingsIntent(context),
+                                                )
+                                            },
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .defaultMinSize(minHeight = 48.dp)
+                                                .testTag("settings_battery_opt_button"),
+                                        ) {
+                                            Text("Battery Settings")
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }

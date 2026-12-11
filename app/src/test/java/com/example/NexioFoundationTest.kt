@@ -885,7 +885,8 @@ class NexioFoundationTest {
         assertFalse(voiceModule.state.value.isListening)
         assertTrue(keyStore.hasApiKey("gemini"))
 
-        // True backgrounding pauses active live session / owner sampling safely while retaining history & profile
+        // True backgrounding pauses active live session when backgroundLiveEnabled is disabled while retaining history & profile
+        voiceModule.setBackgroundLiveEnabled(false)
         voiceModule.onAppBackgrounded()
         ownerVoice.onAppBackgrounded()
         assertFalse(voiceModule.state.value.liveSessionActive)

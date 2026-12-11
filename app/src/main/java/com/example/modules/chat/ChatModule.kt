@@ -9,6 +9,9 @@ import com.example.core.ai.ConnectionManager
 import com.example.core.ai.SafeContentGuard
 import com.example.core.entitlement.EntitlementManager
 import com.example.core.entitlement.FeatureGate
+import com.example.modules.automation.NexioPhoneToolCatalog
+import com.example.modules.automation.NexioPhoneToolExecutor
+import com.example.modules.automation.PendingToolConfirmation
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -27,19 +30,19 @@ enum class ChatLanguageMode(
 ) {
     AUTO(
         label = "Auto",
-        promptHint = "Match the user's language naturally: reply in Hindi (Devanagari) for Hindi, Hinglish (Roman Hindi + English) for Hinglish, or English for English.",
+        promptHint = "Reply in the user's language (Hindi Devanagari, Hinglish, or English).",
     ),
     ENGLISH(
         label = "English",
-        promptHint = "Reply clearly and concisely in English.",
+        promptHint = "Reply concisely in English.",
     ),
     HINDI(
         label = "हिंदी",
-        promptHint = "Reply naturally and politely in Hindi (Devanagari script).",
+        promptHint = "Reply naturally in Hindi (Devanagari).",
     ),
     HINGLISH(
         label = "Hinglish",
-        promptHint = "Reply naturally in conversational Hinglish (Roman script mixing Hindi and English smoothly).",
+        promptHint = "Reply naturally in conversational Hinglish.",
     ),
 }
 
@@ -67,6 +70,7 @@ data class ChatUiState(
     val isGenerating: Boolean = false,
     val lastError: AiError? = null,
     val moduleError: String? = null,
+    val pendingToolConfirmation: PendingToolConfirmation? = null,
 )
 
 /**
@@ -79,6 +83,8 @@ class ChatModule(
     dispatcher: kotlinx.coroutines.CoroutineDispatcher? = null,
     private val onAssistantReply: ((messageId: String, text: String) -> Unit)? = null,
     private val entitlementManager: EntitlementManager? = null,
+    private val phoneToolExecutor: NexioPhoneToolExecutor? = null,
+    private val historyStore: ChatHistoryStore? = null,
 ) {
     private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
         _state.update {
@@ -93,12 +99,42 @@ class ChatModule(
         CoroutineScope(SupervisorJob() + (dispatcher ?: Dispatchers.Main.immediate) + exceptionHandler)
     }
     private var activeSendJob: Job? = null
+    private var lastPersistJob: Job? = null
+    @Volatile
+    private var stateMutationEpoch: Long = 0L
 
     private val _state = MutableStateFlow(ChatUiState())
     val state: StateFlow<ChatUiState> = _state.asStateFlow()
 
+    init {
+        if (historyStore != null) {
+            val launchEpoch = stateMutationEpoch
+            scope.launch {
+                if (stateMutationEpoch != launchEpoch) return@launch
+                val snapshot = historyStore.load()
+                if (stateMutationEpoch == launchEpoch) {
+                    val safeMode = if (snapshot.companionMode.requiresPremium &&
+                        entitlementManager?.hasAccess(FeatureGate.GIRLFRIEND_MODE) == false
+                    ) {
+                        CompanionMode.NORMAL
+                    } else {
+                        snapshot.companionMode
+                    }
+                    _state.update { current ->
+                        current.copy(
+                            messages = if (current.messages.isEmpty()) snapshot.messages else current.messages,
+                            languageMode = snapshot.languageMode,
+                            companionMode = safeMode,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     fun setLanguageMode(mode: ChatLanguageMode) {
         _state.update { it.copy(languageMode = mode) }
+        persistHistory()
     }
 
     /**
@@ -108,9 +144,11 @@ class ChatModule(
     fun setCompanionMode(mode: CompanionMode): Boolean {
         if (mode.requiresPremium && entitlementManager?.hasAccess(FeatureGate.GIRLFRIEND_MODE) == false) {
             _state.update { it.copy(companionMode = CompanionMode.NORMAL) }
+            persistHistory()
             return false
         }
         _state.update { it.copy(companionMode = mode) }
+        persistHistory()
         return true
     }
 
@@ -142,6 +180,7 @@ class ChatModule(
                     moduleError = null,
                 )
             }
+            persistHistory()
             runCatching { onAssistantReply?.invoke(replyMsg.id, replyMsg.text) }
             return
         }
@@ -152,8 +191,10 @@ class ChatModule(
                 isGenerating = true,
                 lastError = null,
                 moduleError = null,
+                pendingToolConfirmation = null,
             )
         }
+        persistHistory()
 
         executePrompt(
             prompt = prompt,
@@ -209,8 +250,10 @@ class ChatModule(
                 isGenerating = false,
                 lastError = null,
                 moduleError = null,
+                pendingToolConfirmation = null,
             )
         }
+        persistHistory()
     }
 
     fun clearModuleError() {
@@ -229,6 +272,41 @@ class ChatModule(
                 },
             )
         }
+        persistHistory()
+    }
+
+    fun confirmPendingToolAction(confirmed: Boolean) {
+        val pending = _state.value.pendingToolConfirmation ?: return
+        _state.update { it.copy(pendingToolConfirmation = null) }
+        val languageLabel = _state.value.languageMode.label
+        if (!confirmed) {
+            val cancelledMsg = ChatMessage(
+                role = ChatRole.ASSISTANT,
+                text = "Cancelled ${pending.title}.",
+                languageLabel = languageLabel,
+            )
+            _state.update { it.copy(messages = it.messages + cancelledMsg) }
+            persistHistory()
+            return
+        }
+        val executor = phoneToolExecutor ?: return
+        scope.launch {
+            val res = executor.execute(
+                callId = pending.callId,
+                toolName = pending.toolName,
+                args = pending.args,
+                fromLiveSession = false,
+                bypassConfirmation = true,
+            )
+            val statusMsg = ChatMessage(
+                role = ChatRole.ASSISTANT,
+                text = res.message,
+                languageLabel = languageLabel,
+            )
+            _state.update { it.copy(messages = it.messages + statusMsg) }
+            persistHistory()
+            runCatching { onAssistantReply?.invoke(statusMsg.id, statusMsg.text) }
+        }
     }
 
     private fun executePrompt(
@@ -245,14 +323,45 @@ class ChatModule(
                     languageHint = language.promptHint,
                 )
 
-                when (
-                    val result = connectionManager.generateContent(
+                val result = if (phoneToolExecutor != null && NexioPhoneToolCatalog.shouldAttachToolsForPrompt(prompt)) {
+                    connectionManager.generateContentWithTools(
+                        prompt = prompt,
+                        systemInstruction = systemInstruction,
+                        history = historyTurns,
+                        tools = NexioPhoneToolCatalog.GEMINI_TOOLS_WRAPPER,
+                        maxOutputTokens = 768,
+                    ) { call ->
+                        val res = phoneToolExecutor.execute(
+                            callId = call.id,
+                            toolName = call.name,
+                            args = call.args,
+                            fromLiveSession = false,
+                        )
+                        val pendingConfirm = res.requiresConfirmation
+                        if (pendingConfirm != null) {
+                            _state.update { it.copy(pendingToolConfirmation = pendingConfirm) }
+                            mapOf(
+                                "ok" to false,
+                                "needsUserConfirmation" to true,
+                                "message" to "Showing a confirmation button on screen for: ${pendingConfirm.title}. Ask the user to tap Confirm.",
+                            )
+                        } else {
+                            mapOf(
+                                "ok" to res.success,
+                                "message" to res.message,
+                            )
+                        }
+                    }
+                } else {
+                    connectionManager.generateContent(
                         prompt = prompt,
                         systemInstruction = systemInstruction,
                         history = historyTurns,
                         maxOutputTokens = 768,
                     )
-                ) {
+                }
+
+                when (result) {
                     is AiGenerationResult.Success -> {
                         val replyMsg = ChatMessage(
                             role = ChatRole.ASSISTANT,
@@ -267,6 +376,7 @@ class ChatModule(
                                 lastError = null,
                             )
                         }
+                        persistHistory()
                         runCatching { onAssistantReply?.invoke(replyMsg.id, replyMsg.text) }
                     }
                     is AiGenerationResult.Failure -> {
@@ -282,11 +392,29 @@ class ChatModule(
                                 lastError = result.error,
                             )
                         }
+                        persistHistory()
                     }
                 }
             } catch (_: kotlinx.coroutines.CancellationException) {
                 _state.update { it.copy(isGenerating = false) }
             }
+        }
+    }
+
+    private fun persistHistory() {
+        stateMutationEpoch++
+        val store = historyStore ?: return
+        val snapshotState = _state.value
+        val previous = lastPersistJob
+        lastPersistJob = scope.launch {
+            previous?.join()
+            store.save(
+                ChatHistorySnapshot(
+                    messages = snapshotState.messages,
+                    languageMode = snapshotState.languageMode,
+                    companionMode = snapshotState.companionMode,
+                ),
+            )
         }
     }
 

@@ -1,5 +1,6 @@
 package com.example.core.ai
 
+import com.example.core.security.NexioBase64
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.Types
 import kotlinx.coroutines.delay
@@ -26,9 +27,9 @@ import kotlin.random.Random
  */
 class GeminiApiClient(
     private val baseUrl: String = DEFAULT_BASE_URL,
-    private val maxRetryAttempts: Int = 3,
-    private val baseRetryDelayMs: Long = 600L,
-    private val maxRetryDelayMs: Long = 4_000L,
+    private val maxRetryAttempts: Int = 2,
+    private val baseRetryDelayMs: Long = 450L,
+    private val maxRetryDelayMs: Long = 3_500L,
     httpClient: OkHttpClient? = null,
 ) : AiProvider {
 
@@ -165,6 +166,107 @@ class GeminiApiClient(
         }
     }
 
+    override suspend fun generateWithRawContents(
+        apiKey: String,
+        modelId: String,
+        systemInstruction: String?,
+        contents: List<Map<String, Any?>>,
+        tools: List<Map<String, Any>>,
+        maxOutputTokens: Int,
+    ): AiToolTurnResult {
+        val trimmedKey = apiKey.trim()
+        if (trimmedKey.isEmpty()) {
+            return AiToolTurnResult.Failure(AiError.MissingApiKey())
+        }
+
+        val payloadMap = buildMap<String, Any> {
+            if (!systemInstruction.isNullOrBlank()) {
+                put(
+                    "systemInstruction",
+                    mapOf("parts" to listOf(mapOf("text" to systemInstruction))),
+                )
+            }
+            put("contents", contents)
+            if (tools.isNotEmpty()) {
+                put("tools", tools)
+            }
+            put(
+                "generationConfig",
+                mapOf("maxOutputTokens" to maxOutputTokens),
+            )
+        }
+
+        val rawModel = modelId.trim().removePrefix("models/")
+        val normalizedModelId = if (rawModel.isBlank() || isNonConversationalModel(rawModel)) {
+            DEFAULT_MODEL_ID
+        } else {
+            rawModel
+        }
+        val payloadJson = mapAdapter.toJson(payloadMap)
+        val url = "${baseUrl.trimEnd('/')}/v1beta/models/$normalizedModelId:generateContent"
+        val httpRequest = Request.Builder()
+            .url(url)
+            .post(payloadJson.toRequestBody(JSON_MEDIA_TYPE))
+            .header(HEADER_API_KEY, trimmedKey)
+            .header("Accept", "application/json")
+            .build()
+
+        val startTime = System.currentTimeMillis()
+        return when (val result = executeWithRetry(httpRequest)) {
+            is HttpOutcome.Success -> {
+                val latency = (System.currentTimeMillis() - startTime).coerceAtLeast(1L)
+                parseToolTurnResponse(result.body, normalizedModelId, latency)
+            }
+            is HttpOutcome.Failure -> AiToolTurnResult.Failure(result.error)
+        }
+    }
+
+    override suspend fun synthesizeSpeech(
+        apiKey: String,
+        text: String,
+        voiceName: String,
+        modelId: String,
+    ): AiTtsResult {
+        val trimmedKey = apiKey.trim()
+        if (trimmedKey.isEmpty()) {
+            return AiTtsResult.Failure(AiError.MissingApiKey())
+        }
+        val cleanText = text.trim()
+        if (cleanText.isEmpty()) {
+            return AiTtsResult.Failure(AiError.ClientError(400, "No text to speak."))
+        }
+        val targetModel = modelId.trim().removePrefix("models/").ifBlank { AiProvider.DEFAULT_TTS_MODEL_ID }
+        val targetVoice = voiceName.trim().ifBlank { AiProvider.DEFAULT_FEMALE_TTS_VOICE }
+        val payloadMap = mapOf(
+            "contents" to listOf(
+                mapOf(
+                    "role" to "user",
+                    "parts" to listOf(mapOf("text" to cleanText)),
+                ),
+            ),
+            "generationConfig" to mapOf(
+                "responseModalities" to listOf("AUDIO"),
+                "speechConfig" to mapOf(
+                    "voiceConfig" to mapOf(
+                        "prebuiltVoiceConfig" to mapOf("voiceName" to targetVoice),
+                    ),
+                ),
+            ),
+        )
+        val url = "${baseUrl.trimEnd('/')}/v1beta/models/$targetModel:generateContent"
+        val httpRequest = Request.Builder()
+            .url(url)
+            .post(mapAdapter.toJson(payloadMap).toRequestBody(JSON_MEDIA_TYPE))
+            .header(HEADER_API_KEY, trimmedKey)
+            .header("Accept", "application/json")
+            .build()
+
+        return when (val result = executeWithRetry(httpRequest)) {
+            is HttpOutcome.Success -> parseTtsResponse(result.body, targetModel)
+            is HttpOutcome.Failure -> AiTtsResult.Failure(result.error)
+        }
+    }
+
     private suspend fun executeWithRetry(request: Request): HttpOutcome {
         var lastError: AiError? = null
 
@@ -236,7 +338,9 @@ class GeminiApiClient(
     ): AiHealthResult {
         return try {
             val root = mapAdapter.fromJson(body) ?: emptyMap()
-            val modelsList = root["models"] as? List<Map<String, Any?>> ?: emptyList()
+            val modelsList = (root["models"] as? List<*>)
+                ?.mapNotNull { it as? Map<String, Any?> }
+                .orEmpty()
             val bidiDiscovered = mutableListOf<String>()
             val discovered = modelsList.mapNotNull { item ->
                 val rawName = item["name"] as? String ?: return@mapNotNull null
@@ -263,8 +367,16 @@ class GeminiApiClient(
             val preferredSupportedIds = supportedModels.map { it.id }
             val prioritizedDiscovered = discovered.sortedWith(
                 compareByDescending<String> { preferredSupportedIds.contains(it) }
-                    .thenByDescending { it.contains("flash", ignoreCase = true) && !it.contains("lite", ignoreCase = true) }
+                    .thenByDescending {
+                        it.contains("flash", ignoreCase = true) &&
+                            !it.contains("lite", ignoreCase = true) &&
+                            !it.contains("thinking", ignoreCase = true)
+                    }
                     .thenByDescending { it.contains("flash", ignoreCase = true) }
+                    .thenByDescending {
+                        !it.contains("pro", ignoreCase = true) &&
+                            !it.contains("thinking", ignoreCase = true)
+                    }
                     .thenBy { it.contains("preview", ignoreCase = true) || it.contains("exp", ignoreCase = true) },
             )
             val resolvedModel = when {
@@ -295,18 +407,33 @@ class GeminiApiClient(
         modelId: String,
         latencyMs: Long,
     ): AiGenerationResult {
+        val trimmed = body.trim()
+        if (trimmed.isEmpty()) {
+            return AiGenerationResult.Failure(AiError.ParseError("Gemini returned an empty response payload."))
+        }
+        if (!trimmed.startsWith("{")) {
+            return AiGenerationResult.Failure(AiError.ParseError("Unexpected non-JSON response from Gemini."))
+        }
         return try {
-            val root = mapAdapter.fromJson(body) ?: emptyMap()
-            val candidates = root["candidates"] as? List<Map<String, Any?>> ?: emptyList()
+            val root = mapAdapter.fromJson(trimmed) ?: emptyMap()
+            val promptFeedback = root["promptFeedback"] as? Map<*, *>
+            val blockReason = (promptFeedback?.get("blockReason") as? String)?.trim()?.takeIf { it.isNotEmpty() }
+            val candidates = (root["candidates"] as? List<*>)
+                ?.mapNotNull { it as? Map<String, Any?> }
+                .orEmpty()
             val firstCandidate = candidates.firstOrNull()
             val finishReason = firstCandidate?.get("finishReason") as? String
             val content = firstCandidate?.get("content") as? Map<String, Any?>
-            val parts = content?.get("parts") as? List<Map<String, Any?>> ?: emptyList()
+            val parts = (content?.get("parts") as? List<*>)
+                ?.mapNotNull { it as? Map<String, Any?> }
+                .orEmpty()
             val text = parts.mapNotNull { it["text"] as? String }.joinToString(separator = "").trim()
 
             if (text.isEmpty()) {
-                val reasonMessage = when (finishReason) {
-                    "SAFETY", "RECITATION", "PROHIBITED_CONTENT", "BLOCKLIST" ->
+                val reasonMessage = when {
+                    blockReason != null ->
+                        "Request blocked by Gemini safety filter ($blockReason). Try rephrasing your prompt."
+                    finishReason in setOf("SAFETY", "RECITATION", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII") ->
                         "Response filtered by Gemini ($finishReason). Try rephrasing your prompt."
                     else -> "Gemini returned an empty response payload."
                 }
@@ -322,13 +449,125 @@ class GeminiApiClient(
     }
 
     @Suppress("UNCHECKED_CAST")
+    internal fun parseToolTurnResponse(
+        body: String,
+        modelId: String,
+        latencyMs: Long,
+    ): AiToolTurnResult {
+        val trimmed = body.trim()
+        if (trimmed.isEmpty()) {
+            return AiToolTurnResult.Failure(AiError.ParseError("Gemini returned an empty response payload."))
+        }
+        if (!trimmed.startsWith("{")) {
+            return AiToolTurnResult.Failure(AiError.ParseError("Unexpected non-JSON response from Gemini."))
+        }
+        return try {
+            val root = mapAdapter.fromJson(trimmed) ?: emptyMap()
+            val promptFeedback = root["promptFeedback"] as? Map<*, *>
+            val blockReason = (promptFeedback?.get("blockReason") as? String)?.trim()?.takeIf { it.isNotEmpty() }
+            val candidates = (root["candidates"] as? List<*>)
+                ?.mapNotNull { it as? Map<String, Any?> }
+                .orEmpty()
+            val firstCandidate = candidates.firstOrNull()
+            val finishReason = firstCandidate?.get("finishReason") as? String
+            val content = firstCandidate?.get("content") as? Map<String, Any?>
+            val parts = (content?.get("parts") as? List<*>)
+                ?.mapNotNull { it as? Map<String, Any?> }
+                .orEmpty()
+
+            val functionCalls = parts.mapNotNull { part ->
+                val callMap = part["functionCall"] as? Map<String, Any?> ?: return@mapNotNull null
+                val name = (callMap["name"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: return@mapNotNull null
+                val id = (callMap["id"] as? String)?.trim().orEmpty().ifBlank { name }
+                val args = (callMap["args"] as? Map<String, Any?>).orEmpty()
+                AiFunctionCallPart(id = id, name = name, args = args)
+            }
+
+            if (functionCalls.isNotEmpty() && content != null) {
+                return AiToolTurnResult.FunctionCalls(
+                    calls = functionCalls,
+                    modelContentMap = content,
+                    modelId = modelId,
+                    latencyMs = latencyMs,
+                )
+            }
+
+            val text = parts.mapNotNull { it["text"] as? String }.joinToString(separator = "").trim()
+            if (text.isEmpty()) {
+                val reasonMessage = when {
+                    blockReason != null ->
+                        "Request blocked by Gemini safety filter ($blockReason). Try rephrasing your prompt."
+                    finishReason in setOf("SAFETY", "RECITATION", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII") ->
+                        "Response filtered by Gemini ($finishReason). Try rephrasing your prompt."
+                    else -> "Gemini returned an empty response payload."
+                }
+                AiToolTurnResult.Failure(AiError.ParseError(reasonMessage))
+            } else {
+                AiToolTurnResult.TextResponse(text = text, modelId = modelId, latencyMs = latencyMs)
+            }
+        } catch (e: Exception) {
+            AiToolTurnResult.Failure(
+                AiError.ParseError("Failed to parse Gemini response: ${e.message ?: "invalid JSON"}"),
+            )
+        }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    internal fun parseTtsResponse(
+        body: String,
+        modelId: String,
+    ): AiTtsResult {
+        val trimmed = body.trim()
+        if (trimmed.isEmpty() || !trimmed.startsWith("{")) {
+            return AiTtsResult.Failure(AiError.ParseError("Gemini TTS returned an unexpected response."))
+        }
+        return try {
+            val root = mapAdapter.fromJson(trimmed) ?: emptyMap()
+            val candidates = (root["candidates"] as? List<*>)
+                ?.mapNotNull { it as? Map<String, Any?> }
+                .orEmpty()
+            val content = candidates.firstOrNull()?.get("content") as? Map<String, Any?>
+            val parts = (content?.get("parts") as? List<*>)
+                ?.mapNotNull { it as? Map<String, Any?> }
+                .orEmpty()
+            for (part in parts) {
+                val inlineData = part["inlineData"] as? Map<String, Any?> ?: continue
+                val mimeType = (inlineData["mimeType"] as? String).orEmpty()
+                val data = inlineData["data"] as? String ?: continue
+                if (mimeType.startsWith("audio/", ignoreCase = true) || mimeType.isBlank()) {
+                    val bytes = decodeBase64(data)
+                    if (bytes != null && bytes.isNotEmpty()) {
+                        val rate = RATE_REGEX.find(mimeType)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                            ?.coerceIn(8_000, 48_000) ?: 24_000
+                        return AiTtsResult.Success(
+                            pcmBytes = bytes,
+                            sampleRateHz = rate,
+                            modelId = modelId,
+                        )
+                    }
+                }
+            }
+            AiTtsResult.Failure(AiError.ParseError("Gemini TTS returned no audio bytes."))
+        } catch (e: Exception) {
+            AiTtsResult.Failure(
+                AiError.ParseError("Failed to parse Gemini TTS response: ${e.message ?: "invalid JSON"}"),
+            )
+        }
+    }
+
+    private fun decodeBase64(b64: String): ByteArray? = NexioBase64.decode(b64)
+
+    @Suppress("UNCHECKED_CAST")
     private fun classifyHttpError(
         statusCode: Int,
         body: String,
         retryAfterSeconds: Int?,
     ): AiError {
+        val trimmedBody = body.trim()
         val parsed = runCatching {
-            val root = mapAdapter.fromJson(body)
+            if (!trimmedBody.startsWith("{")) return@runCatching null
+            val root = mapAdapter.fromJson(trimmedBody)
             val errObj = root?.get("error") as? Map<String, Any?>
             Pair(errObj?.get("status") as? String ?: "", errObj?.get("message") as? String ?: "")
         }.getOrNull()
@@ -389,6 +628,7 @@ class GeminiApiClient(
         const val DEFAULT_MODEL_ID = "gemini-4-hydrogen"
         private const val HEADER_API_KEY = "x-goog-api-key"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        private val RATE_REGEX = Regex("""rate=(\d+)""", RegexOption.IGNORE_CASE)
         private val CURRENT_SUPPORTED_IDS = listOf(
             "gemini-4-hydrogen",
             "gemini-3.8-flash",

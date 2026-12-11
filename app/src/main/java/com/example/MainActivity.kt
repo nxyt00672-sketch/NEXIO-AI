@@ -2,6 +2,9 @@ package com.example
 
 import android.Manifest
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -12,16 +15,21 @@ import androidx.activity.viewModels
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -30,6 +38,7 @@ import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -41,6 +50,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -59,6 +69,7 @@ import com.example.modules.automation.AutomationPresetsUiState
 import com.example.modules.automation.AutomationRulesUiState
 import com.example.modules.automation.AutomationUiState
 import com.example.modules.automation.YouTubeAutomationUiState
+import com.example.modules.character.CharacterState
 import com.example.modules.chat.ChatUiState
 import com.example.modules.ownervoice.OwnerVoiceState
 import com.example.modules.taskagent.TaskAgentUiState
@@ -100,6 +111,7 @@ class MainActivity : ComponentActivity() {
             automationRulesEngine = app.automationRulesEngine,
             automationPresetsManager = app.automationPresetsManager,
             taskAgentModule = app.taskAgentModule,
+            crashRecoveryStore = app.crashRecoveryStore,
         )
     }
 
@@ -115,11 +127,13 @@ class MainActivity : ComponentActivity() {
             val chatState by viewModel.chatState.collectAsStateWithLifecycle()
             val voiceState by viewModel.voiceState.collectAsStateWithLifecycle()
             val ownerVoiceState by viewModel.ownerVoiceState.collectAsStateWithLifecycle()
+            val characterState by viewModel.characterState.collectAsStateWithLifecycle()
             val automationState by viewModel.automationState.collectAsStateWithLifecycle()
             val youTubeAutomationState by viewModel.youTubeAutomationState.collectAsStateWithLifecycle()
             val automationRulesState by viewModel.automationRulesState.collectAsStateWithLifecycle()
             val automationPresetsState by viewModel.automationPresetsState.collectAsStateWithLifecycle()
             val taskAgentState by viewModel.taskAgentState.collectAsStateWithLifecycle()
+            val recoveredCrashLog by viewModel.recoveredCrashLog.collectAsStateWithLifecycle()
             val showBrandIntro by viewModel.showBrandIntro.collectAsStateWithLifecycle()
 
             NexioTheme(
@@ -162,11 +176,13 @@ class MainActivity : ComponentActivity() {
                             chatState = chatState,
                             voiceState = voiceState,
                             ownerVoiceState = ownerVoiceState,
+                            characterState = characterState,
                             automationState = automationState,
                             youTubeAutomationState = youTubeAutomationState,
                             automationRulesState = automationRulesState,
                             automationPresetsState = automationPresetsState,
                             taskAgentState = taskAgentState,
+                            recoveredCrashLog = recoveredCrashLog,
                         )
                     }
 
@@ -190,6 +206,20 @@ class MainActivity : ComponentActivity() {
             (application as? NexioApplication)?.onAppBackgrounded()
         }
     }
+
+    override fun onDestroy() {
+        if (isFinishing && !isChangingConfigurations) {
+            val app = application as? NexioApplication
+            if (app != null &&
+                !app.voiceModule.shouldKeepLiveAliveInBackground() &&
+                !app.voiceModule.isOverlayServiceOwningLive()
+            ) {
+                app.voiceModule.release()
+                app.ownerVoiceModule.release()
+            }
+        }
+        super.onDestroy()
+    }
 }
 
 @Composable
@@ -204,11 +234,13 @@ private fun NexioNavigationShell(
     chatState: ChatUiState,
     voiceState: VoiceUiState,
     ownerVoiceState: OwnerVoiceState,
+    characterState: CharacterState,
     automationState: AutomationUiState,
     youTubeAutomationState: YouTubeAutomationUiState,
     automationRulesState: AutomationRulesUiState,
     automationPresetsState: AutomationPresetsUiState,
     taskAgentState: TaskAgentUiState,
+    recoveredCrashLog: String?,
 ) {
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
@@ -374,11 +406,22 @@ private fun NexioNavigationShell(
                         }
                     }
 
-                    NavHost(
-                        navController = navController,
-                        startDestination = NexioRoutes.ROUTE_HOME_HUB,
-                        modifier = Modifier.weight(1f),
-                    ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        if (recoveredCrashLog != null) {
+                            NexioRecoveredBanner(
+                                onCopyLog = {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    cm?.setPrimaryClip(ClipData.newPlainText("NEXIO Crash Log", recoveredCrashLog))
+                                },
+                                onDismiss = { viewModel.dismissRecoveredCrashLog() },
+                            )
+                        }
+
+                        NavHost(
+                            navController = navController,
+                            startDestination = NexioRoutes.ROUTE_HOME_HUB,
+                            modifier = Modifier.weight(1f),
+                        ) {
                         composable(NexioRoutes.ROUTE_HOME_HUB) {
                             HomeHubScreen(
                                 connectionState = connectionState,
@@ -406,6 +449,7 @@ private fun NexioNavigationShell(
                                 onSpeakChatMessage = { msg -> viewModel.voiceModule.speakChatMessage(msg.id, msg.text) },
                                 onStopSpeaking = { viewModel.voiceModule.stopSpeaking() },
                                 onSelectCompanionMode = { viewModel.selectCompanionMode(it) },
+                                onConfirmToolAction = { viewModel.confirmChatToolAction(it) },
                                 onOpenLicenseDialog = { showLicenseDialog = true },
                             )
                         }
@@ -415,7 +459,9 @@ private fun NexioNavigationShell(
                                 entitlementState = entitlementState,
                                 voiceState = voiceState,
                                 ownerVoiceState = ownerVoiceState,
+                                characterState = characterState,
                                 orbState = orbState,
+                                onClearCharacterError = { viewModel.characterModule.clearModuleError() },
                                 onUpdateMicPermission = { viewModel.voiceModule.updateMicPermission(it) },
                                 onStartLiveSession = { viewModel.voiceModule.startLiveSession() },
                                 onStopLiveSession = { viewModel.voiceModule.stopLiveSession() },
@@ -447,6 +493,10 @@ private fun NexioNavigationShell(
                                 onSystemAudioConsentResult = { code, data ->
                                     viewModel.voiceModule.onSystemAudioConsentResult(code, data)
                                 },
+                                onToggleMute = { viewModel.toggleVoiceMute() },
+                                onStartScreenLook = { viewModel.startScreenLook() },
+                                onStopScreenLook = { viewModel.stopScreenLook() },
+                                onConfirmToolAction = { viewModel.confirmVoiceToolAction(it) },
                                 onOpenLicenseDialog = { showLicenseDialog = true },
                             )
                         }
@@ -588,7 +638,10 @@ private fun NexioNavigationShell(
                                 themeMode = themeMode,
                                 accentPreset = accentPreset,
                                 orbState = orbState,
+                                voiceState = voiceState,
                                 userProfileState = userProfileState,
+                                chatLanguageMode = chatState.languageMode,
+                                companionMode = chatState.companionMode,
                                 onSaveAndTestKey = { viewModel.saveAndTestApiKey(it) },
                                 onTestConnection = { viewModel.testConnection() },
                                 onClearKey = { viewModel.clearApiKey() },
@@ -615,10 +668,72 @@ private fun NexioNavigationShell(
                                 onSyncAccessibilityPermission = {
                                     viewModel.automationModule.refreshAccessibilityAvailability(it)
                                 },
+                                onSelectChatLanguage = { viewModel.selectLanguageEverywhere(it) },
+                                onSelectCompanionMode = { viewModel.selectCompanionMode(it) },
+                                onSelectLiveVoice = { viewModel.selectLiveVoice(it) },
+                                onSelectLiveModel = { viewModel.selectLiveModel(it) },
+                                onSetBackgroundLive = { viewModel.setBackgroundLiveEnabled(it) },
+                                onSetIdleTimeoutMinutes = { viewModel.setLiveIdleTimeoutMinutes(it) },
+                                onDismissBatteryOptPrompt = { viewModel.dismissBatteryOptPrompt() },
                             )
+                            }
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun NexioRecoveredBanner(
+    onCopyLog: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var copied by rememberSaveable { mutableStateOf(false) }
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 8.dp)
+            .testTag("recovered_crash_card"),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.secondaryContainer,
+        ),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "NEXIO recovered",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                )
+                Text(
+                    text = "Previous issue saved locally only.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                )
+            }
+            TextButton(
+                onClick = {
+                    onCopyLog()
+                    copied = true
+                },
+                modifier = Modifier.testTag("copy_crash_log_button"),
+            ) {
+                Text(if (copied) "Copied" else "Copy log")
+            }
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.testTag("dismiss_crash_log_button"),
+            ) {
+                Text("Dismiss")
             }
         }
     }

@@ -11,6 +11,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.UUID
 
 data class AutomationPresetsUiState(
@@ -52,7 +54,10 @@ class AutomationPresetsManager(
         CoroutineScope(SupervisorJob() + (dispatcher ?: Dispatchers.Main.immediate) + exceptionHandler)
     }
 
+    private val storeSyncMutex = Mutex()
     private var lastPersistJob: Job? = null
+    @Volatile
+    private var stateMutationEpoch: Long = 0L
 
     private val _state = MutableStateFlow(AutomationPresetsUiState())
     val state: StateFlow<AutomationPresetsUiState> = _state.asStateFlow()
@@ -60,16 +65,32 @@ class AutomationPresetsManager(
     init {
         if (queueStore != null) {
             scope.launch {
-                syncFromStore()
+                syncFromStoreInternal(isInitialInit = true)
             }
         }
     }
 
     suspend fun syncFromStore() {
+        syncFromStoreInternal(isInitialInit = false)
+    }
+
+    private suspend fun syncFromStoreInternal(isInitialInit: Boolean) {
         val store = queueStore ?: return
-        val snapshot = store.loadSnapshot()
-        if (snapshot.hasSavedPresets) {
-            _state.update { it.copy(presets = snapshot.presets) }
+        if (!isInitialInit) {
+            lastPersistJob?.join()
+        }
+        storeSyncMutex.withLock {
+            if (isInitialInit && stateMutationEpoch > 0L) {
+                return@withLock
+            }
+            val epochBefore = stateMutationEpoch
+            val snapshot = store.loadSnapshot()
+            if (isInitialInit && stateMutationEpoch != epochBefore) {
+                return@withLock
+            }
+            if (snapshot.hasSavedPresets) {
+                _state.update { it.copy(presets = snapshot.presets) }
+            }
         }
     }
 
@@ -311,6 +332,7 @@ class AutomationPresetsManager(
     }
 
     private fun persistPresets(presets: List<AutomationPresetTemplate>) {
+        stateMutationEpoch++
         val store = queueStore ?: return
         val previous = lastPersistJob
         lastPersistJob = scope.launch {

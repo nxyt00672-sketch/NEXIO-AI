@@ -11,6 +11,7 @@ import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
 import android.os.Build
+import com.example.core.permissions.NexioPermissionHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -33,6 +34,14 @@ interface LiveAudioDevice {
     fun flushOutputAudio()
     fun stopAll()
     fun setOutputRmsListener(listener: ((Float) -> Unit)?) {}
+    fun playOneShotPcm(
+        pcmBytes: ByteArray,
+        sampleRateHz: Int,
+        onComplete: (completedCleanly: Boolean) -> Unit,
+    ) {
+        onComplete(true)
+    }
+    fun stopOneShotPcm() {}
 }
 
 /**
@@ -49,6 +58,7 @@ class AndroidLiveAudioDevice(
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var captureJob: Job? = null
     private var playbackJob: Job? = null
+    private var oneShotJob: Job? = null
 
     private var audioRecord: AudioRecord? = null
     private var playbackCaptureRecord: AudioRecord? = null
@@ -57,6 +67,9 @@ class AndroidLiveAudioDevice(
 
     @Volatile
     private var audioTrack: AudioTrack? = null
+
+    @Volatile
+    private var oneShotTrack: AudioTrack? = null
 
     @Volatile
     private var currentOutputRateHz: Int = OUTPUT_SAMPLE_RATE_HZ
@@ -81,6 +94,10 @@ class AndroidLiveAudioDevice(
         ensurePlaybackLoop()
 
         captureJob = ioScope.launch {
+            if (!NexioPermissionHelper.isMicrophoneGranted(context)) {
+                onError("Microphone permission was revoked. Grant mic access to continue.")
+                return@launch
+            }
             val minBufBytes = AudioRecord.getMinBufferSize(
                 INPUT_SAMPLE_RATE_HZ,
                 AudioFormat.CHANNEL_IN_MONO,
@@ -151,42 +168,59 @@ class AndroidLiveAudioDevice(
             val pcmOutBytes = ByteArray(CHUNK_BYTES_20MS)
             val byteBuf = ByteBuffer.wrap(pcmOutBytes).order(ByteOrder.LITTLE_ENDIAN)
 
-            while (isActive && audioRecord === micRecord) {
-                val readCount = micRecord.read(micShorts, 0, micShorts.size, AudioRecord.READ_BLOCKING)
-                if (readCount <= 0) {
-                    delay(10L)
-                    continue
-                }
+            try {
+                while (isActive && audioRecord === micRecord) {
+                    val readCount = micRecord.read(micShorts, 0, micShorts.size, AudioRecord.READ_BLOCKING)
+                    if (readCount <= 0) {
+                        delay(10L)
+                        continue
+                    }
 
-                val slice = if (readCount == micShorts.size) micShorts else micShorts.copyOf(readCount)
-                val filteredMic = audioFilterEngine.processBuffer(slice, INPUT_SAMPLE_RATE_HZ)
+                    val slice = if (readCount == micShorts.size) micShorts else micShorts.copyOf(readCount)
+                    val filteredMic = audioFilterEngine.processBuffer(slice, INPUT_SAMPLE_RATE_HZ)
 
-                // Mix system/video playback audio if Premium MediaProjection playback capture is active
-                val sysRec = playbackCaptureRecord
-                if (sysRec != null && sysRec.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                    val sysRead = sysRec.read(sysShorts, 0, filteredMic.size, AudioRecord.READ_NON_BLOCKING)
-                    if (sysRead > 0) {
-                        for (i in 0 until minOf(sysRead, filteredMic.size)) {
-                            val mixed = filteredMic[i].toInt() + sysShorts[i].toInt()
-                            filteredMic[i] = mixed.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                    // Mix system/video playback audio if Premium MediaProjection playback capture is active
+                    val sysRec = playbackCaptureRecord
+                    if (sysRec != null && sysRec.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                        val sysRead = sysRec.read(sysShorts, 0, filteredMic.size, AudioRecord.READ_NON_BLOCKING)
+                        if (sysRead > 0) {
+                            for (i in 0 until minOf(sysRead, filteredMic.size)) {
+                                val mixed = filteredMic[i].toInt() + sysShorts[i].toInt()
+                                filteredMic[i] = mixed.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                            }
                         }
                     }
-                }
 
-                var sumSq = 0.0
-                byteBuf.clear()
-                for (i in filteredMic.indices) {
-                    val s = filteredMic[i]
-                    sumSq += (s * s).toDouble()
-                    byteBuf.putShort(s)
+                    var sumSq = 0.0
+                    byteBuf.clear()
+                    for (i in filteredMic.indices) {
+                        val s = filteredMic[i]
+                        sumSq += (s * s).toDouble()
+                        byteBuf.putShort(s)
+                    }
+                    val rms = sqrt(sumSq / filteredMic.size.coerceAtLeast(1)).toFloat()
+                    val chunkCopy = if (filteredMic.size == CHUNK_SAMPLES_20MS) {
+                        pcmOutBytes.copyOf()
+                    } else {
+                        pcmOutBytes.copyOf(filteredMic.size * 2)
+                    }
+                    onPcmChunk(chunkCopy, rms)
                 }
-                val rms = sqrt(sumSq / filteredMic.size.coerceAtLeast(1)).toFloat()
-                val chunkCopy = if (filteredMic.size == CHUNK_SAMPLES_20MS) {
-                    pcmOutBytes.copyOf()
-                } else {
-                    pcmOutBytes.copyOf(filteredMic.size * 2)
+            } catch (_: SecurityException) {
+                onError("Microphone permission was revoked while listening.")
+            } finally {
+                if (audioRecord === micRecord) {
+                    runCatching { aec?.release() }
+                    aec = null
+                    runCatching { ns?.release() }
+                    ns = null
+                    runCatching { micRecord.stop() }
+                    runCatching { micRecord.release() }
+                    audioRecord = null
+                    runCatching { playbackCaptureRecord?.stop() }
+                    runCatching { playbackCaptureRecord?.release() }
+                    playbackCaptureRecord = null
                 }
-                onPcmChunk(chunkCopy, rms)
             }
         }
     }
@@ -276,8 +310,102 @@ class AndroidLiveAudioDevice(
         }
     }
 
+    override fun playOneShotPcm(
+        pcmBytes: ByteArray,
+        sampleRateHz: Int,
+        onComplete: (completedCleanly: Boolean) -> Unit,
+    ) {
+        stopOneShotPcm()
+        if (pcmBytes.isEmpty()) {
+            onComplete(true)
+            return
+        }
+        oneShotJob = ioScope.launch {
+            var completed = false
+            var track: AudioTrack? = null
+            try {
+                val minSize = AudioTrack.getMinBufferSize(
+                    sampleRateHz,
+                    AudioFormat.CHANNEL_OUT_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                ).coerceAtLeast(4096)
+
+                track = AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build(),
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(sampleRateHz)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                            .build(),
+                    )
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .setBufferSizeInBytes(minSize * 2)
+                    .build()
+
+                if (track.state != AudioTrack.STATE_INITIALIZED) {
+                    runCatching { track.release() }
+                    onComplete(false)
+                    return@launch
+                }
+                oneShotTrack = track
+                track.play()
+
+                val chunkBytes = 4096
+                var offset = 0
+                while (isActive && offset < pcmBytes.size) {
+                    val count = minOf(chunkBytes, pcmBytes.size - offset)
+                    val written = track.write(pcmBytes, offset, count, AudioTrack.WRITE_BLOCKING)
+                    if (written <= 0) break
+                    outputRmsListener?.invoke(computePcm16RmsNormalized(pcmBytes.copyOfRange(offset, offset + count)))
+                    offset += written
+                }
+
+                val totalFrames = pcmBytes.size / 2
+                val expectedMs = ((totalFrames * 1000L) / sampleRateHz.coerceAtLeast(8_000)).coerceAtLeast(150L)
+                val deadline = System.currentTimeMillis() + expectedMs + 600L
+                while (isActive && System.currentTimeMillis() < deadline) {
+                    val head = runCatching { track.playbackHeadPosition }.getOrDefault(totalFrames)
+                    if (head >= totalFrames) break
+                    delay(40L)
+                }
+                completed = isActive
+            } catch (_: Throwable) {
+                completed = false
+            } finally {
+                outputRmsListener?.invoke(0f)
+                oneShotTrack = null
+                runCatching {
+                    track?.pause()
+                    track?.flush()
+                    track?.release()
+                }
+                onComplete(completed)
+            }
+        }
+    }
+
+    override fun stopOneShotPcm() {
+        oneShotJob?.cancel()
+        oneShotJob = null
+        val track = oneShotTrack
+        oneShotTrack = null
+        outputRmsListener?.invoke(0f)
+        runCatching {
+            track?.pause()
+            track?.flush()
+            track?.release()
+        }
+    }
+
     override fun stopAll() {
         stopCaptureInternal()
+        stopOneShotPcm()
         while (outputQueue.tryReceive().isSuccess) { }
         outputRmsListener?.invoke(0f)
         playbackJob?.cancel()

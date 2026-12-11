@@ -6,6 +6,7 @@ import android.content.SharedPreferences
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import com.example.core.permissions.NexioPermissionHelper
 import com.example.modules.voice.AudioFilterEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -87,7 +88,8 @@ class OwnerVoiceModule(
     private val enablePlatformMic: Boolean = context != null,
     private val audioFilterEngine: AudioFilterEngine = AudioFilterEngine(),
 ) {
-    private val prefs: SharedPreferences? = context?.applicationContext?.getSharedPreferences(
+    private val appContext: Context? = context?.applicationContext
+    private val prefs: SharedPreferences? = appContext?.getSharedPreferences(
         PREFS_NAME,
         Context.MODE_PRIVATE,
     )
@@ -307,7 +309,9 @@ class OwnerVoiceModule(
      * to enroll the owner's voiceprint safely on-device.
      */
     fun startMicEnrollment(hasMicPermission: Boolean) {
-        if (!hasMicPermission) {
+        val grantedNow = hasMicPermission &&
+            (!enablePlatformMic || appContext == null || NexioPermissionHelper.isMicrophoneGranted(appContext))
+        if (!grantedNow) {
             _state.update { it.copy(statusNote = "Microphone permission is required to enroll Om.") }
             return
         }
@@ -366,7 +370,9 @@ class OwnerVoiceModule(
      * Captures a short ~900 ms burst of 80 ms mic chunks and runs Pass / Drop gating.
      */
     fun runQuickMicVerification(hasMicPermission: Boolean) {
-        if (!hasMicPermission) {
+        val grantedNow = hasMicPermission &&
+            (!enablePlatformMic || appContext == null || NexioPermissionHelper.isMicrophoneGranted(appContext))
+        if (!grantedNow) {
             _state.update { it.copy(statusNote = "Microphone permission is required to verify voice.") }
             return
         }
@@ -469,6 +475,10 @@ class OwnerVoiceModule(
 
     @SuppressLint("MissingPermission")
     private fun captureShortBurstPcm(durationMs: Int): ShortArray {
+        val ctx = appContext
+        if (ctx != null && !NexioPermissionHelper.isMicrophoneGranted(ctx)) {
+            return ShortArray(0)
+        }
         val minBufBytes = AudioRecord.getMinBufferSize(
             SAMPLE_RATE_HZ,
             AudioFormat.CHANNEL_IN_MONO,

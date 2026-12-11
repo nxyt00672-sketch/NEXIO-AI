@@ -128,11 +128,11 @@ class UserProfileStore(
 
         return buildString {
             if (name.isNotEmpty()) {
-                append("User preferred name: \"$name\". Address the user naturally by this name when greeting or replying.")
+                append("User preferred name: \"$name\".")
             }
             if (age != null) {
                 if (isNotEmpty()) append(' ')
-                append("User age: $age (keep all guidance helpful, respectful, and strictly SFW).")
+                append("User age: $age (SFW).")
             }
         }
     }

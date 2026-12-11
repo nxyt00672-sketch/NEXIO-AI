@@ -28,6 +28,43 @@ data class AiGenerationRequest(
     val maxOutputTokens: Int = 768,
 )
 
+data class AiFunctionCallPart(
+    val id: String,
+    val name: String,
+    val args: Map<String, Any?> = emptyMap(),
+)
+
+sealed interface AiToolTurnResult {
+    data class TextResponse(
+        val text: String,
+        val modelId: String,
+        val latencyMs: Long,
+    ) : AiToolTurnResult
+
+    data class FunctionCalls(
+        val calls: List<AiFunctionCallPart>,
+        val modelContentMap: Map<String, Any?>,
+        val modelId: String,
+        val latencyMs: Long,
+    ) : AiToolTurnResult
+
+    data class Failure(
+        val error: AiError,
+    ) : AiToolTurnResult
+}
+
+sealed interface AiTtsResult {
+    data class Success(
+        val pcmBytes: ByteArray,
+        val sampleRateHz: Int,
+        val modelId: String,
+    ) : AiTtsResult
+
+    data class Failure(
+        val error: AiError,
+    ) : AiTtsResult
+}
+
 sealed class AiError(
     open val message: String,
     open val retryable: Boolean,
@@ -108,4 +145,51 @@ interface AiProvider {
 
     suspend fun checkHealth(apiKey: String, preferredModelId: String): AiHealthResult
     suspend fun generateContent(apiKey: String, request: AiGenerationRequest): AiGenerationResult
+
+    suspend fun generateWithRawContents(
+        apiKey: String,
+        modelId: String,
+        systemInstruction: String?,
+        contents: List<Map<String, Any?>>,
+        tools: List<Map<String, Any>>,
+        maxOutputTokens: Int = 768,
+    ): AiToolTurnResult {
+        val lastUserText = contents.lastOrNull()
+            ?.let { it["parts"] as? List<*> }
+            ?.mapNotNull { (it as? Map<*, *>)?.get("text") as? String }
+            ?.joinToString("\n")
+            .orEmpty()
+        return when (
+            val fallback = generateContent(
+                apiKey = apiKey,
+                request = AiGenerationRequest(
+                    prompt = lastUserText,
+                    modelId = modelId,
+                    systemInstruction = systemInstruction,
+                    maxOutputTokens = maxOutputTokens,
+                ),
+            )
+        ) {
+            is AiGenerationResult.Success -> AiToolTurnResult.TextResponse(
+                text = fallback.text,
+                modelId = fallback.modelId,
+                latencyMs = fallback.latencyMs,
+            )
+            is AiGenerationResult.Failure -> AiToolTurnResult.Failure(fallback.error)
+        }
+    }
+
+    suspend fun synthesizeSpeech(
+        apiKey: String,
+        text: String,
+        voiceName: String = DEFAULT_FEMALE_TTS_VOICE,
+        modelId: String = DEFAULT_TTS_MODEL_ID,
+    ): AiTtsResult = AiTtsResult.Failure(
+        AiError.ClientError(404, "Cloud TTS not implemented for this provider."),
+    )
+
+    companion object {
+        const val DEFAULT_TTS_MODEL_ID = "gemini-2.5-flash-preview-tts"
+        const val DEFAULT_FEMALE_TTS_VOICE = "Aoede"
+    }
 }

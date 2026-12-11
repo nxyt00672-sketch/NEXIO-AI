@@ -8,7 +8,9 @@ import com.example.core.entitlement.FirestoreEntitlementRepository
 import com.example.core.entitlement.GoogleAuthManager
 import com.example.core.security.AndroidKeystoreApiKeyStore
 import com.example.core.security.ApiKeyStore
+import com.example.modules.automation.AndroidPhoneToolPlatformAdapter
 import com.example.modules.automation.AutomationModule
+import com.example.modules.automation.NexioPhoneToolExecutor
 import com.example.modules.character.CharacterModule
 import com.example.modules.chat.ChatModule
 import com.example.modules.ownervoice.OwnerVoiceModule
@@ -73,11 +75,21 @@ class NexioApplication : Application() {
     lateinit var taskAgentModule: TaskAgentModule
         private set
 
+    lateinit var phoneToolExecutor: NexioPhoneToolExecutor
+        private set
+
+    lateinit var crashRecoveryStore: com.example.core.crash.NexioCrashRecoveryStore
+        private set
+
     lateinit var audioFilterEngine: com.example.modules.voice.AudioFilterEngine
         private set
 
     override fun onCreate() {
+        crashRecoveryStore = com.example.core.crash.NexioCrashRecoveryStore.create(this)
+        crashRecoveryStore.installGlobalHandler()
         super.onCreate()
+        crashRecoveryStore.loadLastCrashAsync()
+
         themeController = ThemeController(this)
         userProfileStore = com.example.core.profile.UserProfileStore.create(this)
         apiKeyStore = AndroidKeystoreApiKeyStore(this)
@@ -93,6 +105,7 @@ class NexioApplication : Application() {
         orbController = OrbController(this)
 
         audioFilterEngine = com.example.modules.voice.AudioFilterEngine()
+        phoneToolExecutor = NexioPhoneToolExecutor(AndroidPhoneToolPlatformAdapter(this))
         characterModule = CharacterModule()
         ownerVoiceModule = OwnerVoiceModule(
             context = this,
@@ -105,6 +118,7 @@ class NexioApplication : Application() {
             ownerVoiceModule = ownerVoiceModule,
             audioFilterEngine = audioFilterEngine,
             entitlementManager = entitlementManager,
+            phoneToolExecutor = phoneToolExecutor,
         )
         chatModule = ChatModule(
             connectionManager = connectionManager,
@@ -114,6 +128,8 @@ class NexioApplication : Application() {
                 }
             },
             entitlementManager = entitlementManager,
+            phoneToolExecutor = phoneToolExecutor,
+            historyStore = com.example.modules.chat.ChatHistoryStore.create(this),
         )
         automationModule = AutomationModule(connectionManager)
         automationQueueStore = com.example.modules.automation.AutomationQueueStore.create(this)
@@ -141,20 +157,19 @@ class NexioApplication : Application() {
     }
 
     fun onAppBackgrounded() {
-        val keepLiveInOrbService = ::voiceModule.isInitialized &&
-            voiceModule.isOverlayServiceOwningLive() &&
-            voiceModule.state.value.liveSessionActive
+        val keepLiveInBackground = ::voiceModule.isInitialized &&
+            voiceModule.shouldKeepLiveAliveInBackground()
 
-        if (::voiceModule.isInitialized && !keepLiveInOrbService) {
+        if (::voiceModule.isInitialized && !keepLiveInBackground) {
             voiceModule.onAppBackgrounded()
         }
-        if (::ownerVoiceModule.isInitialized && !keepLiveInOrbService) {
+        if (::ownerVoiceModule.isInitialized && !keepLiveInBackground) {
             ownerVoiceModule.onAppBackgrounded()
         }
         if (::characterModule.isInitialized) {
             characterModule.onAppBackgrounded()
         }
-        if (::audioFilterEngine.isInitialized && !keepLiveInOrbService) {
+        if (::audioFilterEngine.isInitialized && !keepLiveInBackground) {
             audioFilterEngine.resetSessionBuffers()
         }
         if (::youTubeAutomationModule.isInitialized) {

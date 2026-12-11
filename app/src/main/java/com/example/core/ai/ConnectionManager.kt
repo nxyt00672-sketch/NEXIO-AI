@@ -8,6 +8,7 @@ import android.net.NetworkCapabilities
 import com.example.core.profile.UserProfileStore
 import com.example.core.security.ApiKeyStore
 import com.example.core.security.StoredKeyMetadata
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -18,6 +19,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 sealed interface ConnectionStatus {
     data object NotConfigured : ConnectionStatus
@@ -40,6 +42,7 @@ data class ConnectionUiState(
     val status: ConnectionStatus = ConnectionStatus.NotConfigured,
     val isNetworkAvailable: Boolean = true,
     val selectedModelId: String = DEFAULT_MODEL_ID,
+    val resolvedRemoteModel: String? = null,
     val supportedModels: List<AiModelOption> = emptyList(),
     val discoveredRemoteModels: List<String> = emptyList(),
     val discoveredLiveModels: List<String> = emptyList(),
@@ -70,6 +73,7 @@ class ConnectionManager(
     private val keyStore: ApiKeyStore,
     private val provider: AiProvider = GeminiApiClient(),
     private val userProfileStore: UserProfileStore? = null,
+    private val ioDispatcher: CoroutineDispatcher? = null,
 ) {
     private val appContext: Context = context.applicationContext
     private val prefs: SharedPreferences =
@@ -105,6 +109,9 @@ class ConnectionManager(
         if (rawSavedModel != resolvedModel) {
             prefs.edit().putString(KEY_SELECTED_MODEL, resolvedModel).apply()
         }
+        val cachedRemoteModel = prefs.getString(KEY_RESOLVED_REMOTE_MODEL, null)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() && !GeminiApiClient.isNonConversationalModel(it) }
         val metadata = keyStore.getKeyMetadata(providerKey)
         val initialStatus = if (metadata != null) {
             ConnectionStatus.ConfiguredUnverified
@@ -117,6 +124,7 @@ class ConnectionManager(
             status = initialStatus,
             isNetworkAvailable = querySystemNetworkAvailable(),
             selectedModelId = resolvedModel,
+            resolvedRemoteModel = cachedRemoteModel,
             supportedModels = provider.supportedModels,
             keyMetadata = metadata,
         )
@@ -244,8 +252,11 @@ class ConnectionManager(
 
     fun selectModel(modelId: String) {
         val resolved = resolveSelectedModel(modelId)
-        prefs.edit().putString(KEY_SELECTED_MODEL, resolved).apply()
-        _state.update { it.copy(selectedModelId = resolved) }
+        prefs.edit()
+            .putString(KEY_SELECTED_MODEL, resolved)
+            .remove(KEY_RESOLVED_REMOTE_MODEL)
+            .apply()
+        _state.update { it.copy(selectedModelId = resolved, resolvedRemoteModel = null) }
     }
 
     fun saveApiKey(rawKey: String, testImmediately: Boolean = true): Result<StoredKeyMetadata> {
@@ -278,11 +289,14 @@ class ConnectionManager(
     fun clearApiKey() {
         activeHealthJob?.cancel()
         keyStore.clearApiKey(provider.providerId.id)
+        prefs.edit().remove(KEY_RESOLVED_REMOTE_MODEL).apply()
         _state.update {
             it.copy(
                 keyMetadata = null,
                 status = ConnectionStatus.NotConfigured,
+                resolvedRemoteModel = null,
                 discoveredRemoteModels = emptyList(),
+                discoveredLiveModels = emptyList(),
                 lastLatencyMs = null,
                 lastCheckedAtMillis = null,
             )
@@ -343,6 +357,11 @@ class ConnectionManager(
                     val resolvedActiveModel = result.activeModel
                         .takeIf { it.isNotBlank() && !GeminiApiClient.isNonConversationalModel(it) }
                         ?: syncedUiModel
+                    val cachedRemote = resolveCachedRemoteCandidate(resolvedActiveModel, supportedIds)
+                    prefs.edit().apply {
+                        if (cachedRemote != null) putString(KEY_RESOLVED_REMOTE_MODEL, cachedRemote)
+                        else remove(KEY_RESOLVED_REMOTE_MODEL)
+                    }.apply()
                     _state.update {
                         it.copy(
                             status = ConnectionStatus.Connected(
@@ -352,6 +371,7 @@ class ConnectionManager(
                             ),
                             isNetworkAvailable = true,
                             selectedModelId = syncedUiModel,
+                            resolvedRemoteModel = cachedRemote,
                             discoveredRemoteModels = filteredRemoteModels,
                             discoveredLiveModels = result.liveAudioModels,
                             lastLatencyMs = result.latencyMs,
@@ -380,12 +400,13 @@ class ConnectionManager(
     suspend fun ensureConnectedOrRecover(): Boolean {
         val current = _state.value
         if (current.status is ConnectionStatus.Connected && current.isNetworkAvailable) return true
-        val apiKey = keyStore.getApiKey(provider.providerId.id)
+        val apiKey = runOffMainThread { keyStore.getApiKey(provider.providerId.id) }
         if (apiKey.isNullOrBlank()) {
             _state.update { it.copy(status = ConnectionStatus.NotConfigured) }
             return false
         }
-        if (!current.isNetworkAvailable && !querySystemNetworkAvailable()) {
+        val netAvailable = current.isNetworkAvailable || runOffMainThread { querySystemNetworkAvailable() }
+        if (!netAvailable) {
             _state.update {
                 it.copy(
                     isNetworkAvailable = false,
@@ -415,13 +436,22 @@ class ConnectionManager(
                     _state.value.selectedModelId
                 }
                 if (syncedUiModel != _state.value.selectedModelId) {
-                    prefs.edit().putString(KEY_SELECTED_MODEL, syncedUiModel).apply()
+                    runOffMainThread {
+                        prefs.edit().putString(KEY_SELECTED_MODEL, syncedUiModel).apply()
+                    }
                 }
                 val filteredRemoteModels = result.availableModels
                     .filterNot { GeminiApiClient.isNonConversationalModel(it) }
                 val resolvedActiveModel = result.activeModel
                     .takeIf { it.isNotBlank() && !GeminiApiClient.isNonConversationalModel(it) }
                     ?: syncedUiModel
+                val cachedRemote = resolveCachedRemoteCandidate(resolvedActiveModel, supportedIds)
+                runOffMainThread {
+                    prefs.edit().apply {
+                        if (cachedRemote != null) putString(KEY_RESOLVED_REMOTE_MODEL, cachedRemote)
+                        else remove(KEY_RESOLVED_REMOTE_MODEL)
+                    }.apply()
+                }
                 _state.update {
                     it.copy(
                         status = ConnectionStatus.Connected(
@@ -431,6 +461,7 @@ class ConnectionManager(
                         ),
                         isNetworkAvailable = true,
                         selectedModelId = syncedUiModel,
+                        resolvedRemoteModel = cachedRemote,
                         discoveredRemoteModels = filteredRemoteModels,
                         discoveredLiveModels = result.liveAudioModels,
                         lastLatencyMs = result.latencyMs,
@@ -458,7 +489,7 @@ class ConnectionManager(
         history: List<AiConversationTurn> = emptyList(),
         maxOutputTokens: Int = 768,
     ): AiGenerationResult {
-        val apiKey = keyStore.getApiKey(provider.providerId.id)
+        val apiKey = runOffMainThread { keyStore.getApiKey(provider.providerId.id) }
         if (apiKey.isNullOrBlank()) {
             _state.update { it.copy(status = ConnectionStatus.NotConfigured) }
             return AiGenerationResult.Failure(AiError.MissingApiKey())
@@ -470,12 +501,9 @@ class ConnectionManager(
             _state.update { it.copy(status = ConnectionStatus.DegradedOrError(offlineError)) }
             return AiGenerationResult.Failure(offlineError)
         }
-        val storedModel = _state.value.selectedModelId
-        var activeRequestModel = if (GeminiApiClient.isNonConversationalModel(storedModel)) {
-            resolveSelectedModel(storedModel)
-        } else {
-            storedModel
-        }
+        val stateSnapshot = _state.value
+        val storedModel = stateSnapshot.selectedModelId
+        var activeRequestModel = pickInitialRequestModel(stateSnapshot, storedModel)
 
         val effectiveSystemInstruction = enrichSystemInstruction(systemInstruction)
 
@@ -513,7 +541,9 @@ class ConnectionManager(
                 val fallbackResult = attemptModel(primaryFallback)
                 if (fallbackResult is AiGenerationResult.Success) {
                     if (primaryFallback in supportedIds) {
-                        prefs.edit().putString(KEY_SELECTED_MODEL, primaryFallback).apply()
+                        runOffMainThread {
+                            prefs.edit().putString(KEY_SELECTED_MODEL, primaryFallback).apply()
+                        }
                         _state.update { it.copy(selectedModelId = primaryFallback) }
                     }
                 }
@@ -531,7 +561,12 @@ class ConnectionManager(
                     if (discoveredHealth is AiHealthResult.Healthy) {
                         val safeRemoteModels = discoveredHealth.availableModels
                             .filterNot { GeminiApiClient.isNonConversationalModel(it) }
-                        _state.update { it.copy(discoveredRemoteModels = safeRemoteModels) }
+                        _state.update {
+                            it.copy(
+                                discoveredRemoteModels = safeRemoteModels,
+                                discoveredLiveModels = discoveredHealth.liveAudioModels,
+                            )
+                        }
                         remoteCandidates = safeRemoteModels.filter { it !in triedModels }
                     }
                 }
@@ -542,8 +577,20 @@ class ConnectionManager(
                     result = remoteResult
                     if (remoteResult is AiGenerationResult.Success) {
                         if (remoteCandidate in supportedIds) {
-                            prefs.edit().putString(KEY_SELECTED_MODEL, remoteCandidate).apply()
-                            _state.update { it.copy(selectedModelId = remoteCandidate) }
+                            runOffMainThread {
+                                prefs.edit()
+                                    .putString(KEY_SELECTED_MODEL, remoteCandidate)
+                                    .remove(KEY_RESOLVED_REMOTE_MODEL)
+                                    .apply()
+                            }
+                            _state.update {
+                                it.copy(selectedModelId = remoteCandidate, resolvedRemoteModel = null)
+                            }
+                        } else {
+                            runOffMainThread {
+                                prefs.edit().putString(KEY_RESOLVED_REMOTE_MODEL, remoteCandidate).apply()
+                            }
+                            _state.update { it.copy(resolvedRemoteModel = remoteCandidate) }
                         }
                         break
                     }
@@ -561,8 +608,13 @@ class ConnectionManager(
                     val candidateResult = attemptModel(candidate)
                     result = candidateResult
                     if (candidateResult is AiGenerationResult.Success) {
-                        prefs.edit().putString(KEY_SELECTED_MODEL, candidate).apply()
-                        _state.update { it.copy(selectedModelId = candidate) }
+                        runOffMainThread {
+                            prefs.edit()
+                                .putString(KEY_SELECTED_MODEL, candidate)
+                                .remove(KEY_RESOLVED_REMOTE_MODEL)
+                                .apply()
+                        }
+                        _state.update { it.copy(selectedModelId = candidate, resolvedRemoteModel = null) }
                         break
                     }
                     if (candidateResult is AiGenerationResult.Failure && !shouldFallbackToAnotherModel(candidateResult.error)) {
@@ -608,6 +660,240 @@ class ConnectionManager(
         return result
     }
 
+    /**
+     * Generates a chat reply with optional Gemini `functionDeclarations` tools and runs up to
+     * [maxToolHops] tool execution -> `functionResponse` turns on the active model.
+     */
+    suspend fun generateContentWithTools(
+        prompt: String,
+        systemInstruction: String? = null,
+        history: List<AiConversationTurn> = emptyList(),
+        tools: List<Map<String, Any>>,
+        maxOutputTokens: Int = 768,
+        maxToolHops: Int = 4,
+        onToolCall: suspend (AiFunctionCallPart) -> Map<String, Any?>,
+    ): AiGenerationResult {
+        if (tools.isEmpty()) {
+            return generateContent(
+                prompt = prompt,
+                systemInstruction = systemInstruction,
+                history = history,
+                maxOutputTokens = maxOutputTokens,
+            )
+        }
+
+        val apiKey = runOffMainThread { keyStore.getApiKey(provider.providerId.id) }
+        if (apiKey.isNullOrBlank()) {
+            _state.update { it.copy(status = ConnectionStatus.NotConfigured) }
+            return AiGenerationResult.Failure(AiError.MissingApiKey())
+        }
+        if (!_state.value.isNetworkAvailable) {
+            val offlineError = AiError.NetworkUnavailable(
+                "You are offline. Your saved API key is safe — reconnect and tap Retry.",
+            )
+            _state.update { it.copy(status = ConnectionStatus.DegradedOrError(offlineError)) }
+            return AiGenerationResult.Failure(offlineError)
+        }
+
+        val stateSnapshot = _state.value
+        val storedModel = stateSnapshot.selectedModelId
+        var activeRequestModel = pickInitialRequestModel(stateSnapshot, storedModel)
+
+        val effectiveSystemInstruction = enrichSystemInstruction(systemInstruction)
+        val conversationContents = mutableListOf<Map<String, Any?>>().apply {
+            history.forEach { turn ->
+                val roleName = if (turn.role == AiTurnRole.USER) "user" else "model"
+                add(
+                    mapOf(
+                        "role" to roleName,
+                        "parts" to listOf(mapOf("text" to turn.text)),
+                    ),
+                )
+            }
+            add(
+                mapOf(
+                    "role" to "user",
+                    "parts" to listOf(mapOf("text" to prompt)),
+                ),
+            )
+        }
+
+        suspend fun attemptTurn(targetModel: String, contentsSnapshot: List<Map<String, Any?>>): AiToolTurnResult = try {
+            provider.generateWithRawContents(
+                apiKey = apiKey,
+                modelId = targetModel,
+                systemInstruction = effectiveSystemInstruction,
+                contents = contentsSnapshot,
+                tools = tools,
+                maxOutputTokens = maxOutputTokens,
+            )
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (e: Exception) {
+            AiToolTurnResult.Failure(
+                AiError.NetworkUnavailable(e.message ?: "Unexpected error during Gemini request."),
+            )
+        }
+
+        var firstTurn = attemptTurn(activeRequestModel, conversationContents)
+        if (firstTurn is AiToolTurnResult.Failure && shouldFallbackToAnotherModel(firstTurn.error)) {
+            val tried = mutableSetOf(activeRequestModel)
+            val supportedIds = provider.supportedModels
+                .map { it.id }
+                .filterNot { GeminiApiClient.isNonConversationalModel(it) }
+            val fallbackCandidates = buildList {
+                fallbackModelFor(activeRequestModel)?.let { add(it) }
+                addAll(_state.value.discoveredRemoteModels.filterNot { GeminiApiClient.isNonConversationalModel(it) }.take(3))
+                addAll(supportedIds)
+            }.distinct().filter { it !in tried }
+
+            for (candidate in fallbackCandidates) {
+                tried.add(candidate)
+                val attempt = attemptTurn(candidate, conversationContents)
+                firstTurn = attempt
+                if (attempt !is AiToolTurnResult.Failure || !shouldFallbackToAnotherModel(attempt.error)) {
+                    activeRequestModel = candidate
+                    break
+                }
+            }
+
+            if (firstTurn is AiToolTurnResult.Failure && shouldFallbackToAnotherModel(firstTurn.error)) {
+                val discoveredHealth = runCatching {
+                    provider.checkHealth(apiKey, activeRequestModel)
+                }.getOrNull()
+                if (discoveredHealth is AiHealthResult.Healthy) {
+                    val safeRemoteModels = discoveredHealth.availableModels
+                        .filterNot { GeminiApiClient.isNonConversationalModel(it) }
+                    _state.update {
+                        it.copy(
+                            discoveredRemoteModels = safeRemoteModels,
+                            discoveredLiveModels = discoveredHealth.liveAudioModels,
+                        )
+                    }
+                    for (remoteCandidate in safeRemoteModels.filter { it !in tried }.take(3)) {
+                        tried.add(remoteCandidate)
+                        val attempt = attemptTurn(remoteCandidate, conversationContents)
+                        firstTurn = attempt
+                        if (attempt !is AiToolTurnResult.Failure || !shouldFallbackToAnotherModel(attempt.error)) {
+                            activeRequestModel = remoteCandidate
+                            break
+                        }
+                    }
+                }
+            }
+
+            if (firstTurn !is AiToolTurnResult.Failure && activeRequestModel !in supportedIds) {
+                runOffMainThread {
+                    prefs.edit().putString(KEY_RESOLVED_REMOTE_MODEL, activeRequestModel).apply()
+                }
+                _state.update { it.copy(resolvedRemoteModel = activeRequestModel) }
+            }
+        }
+
+        var totalLatencyMs = 0L
+        var currentTurn = firstTurn
+        var hops = 0
+        while (currentTurn is AiToolTurnResult.FunctionCalls && hops < maxToolHops) {
+            hops++
+            totalLatencyMs += currentTurn.latencyMs
+            conversationContents.add(currentTurn.modelContentMap)
+
+            val responseParts = currentTurn.calls.map { call ->
+                val resultPayload = onToolCall(call)
+                mapOf(
+                    "functionResponse" to mapOf(
+                        "name" to call.name,
+                        "response" to resultPayload,
+                    ),
+                )
+            }
+            conversationContents.add(
+                mapOf(
+                    "role" to "user",
+                    "parts" to responseParts,
+                ),
+            )
+            currentTurn = attemptTurn(currentTurn.modelId, conversationContents)
+        }
+
+        val finalResult = when (currentTurn) {
+            is AiToolTurnResult.TextResponse -> {
+                val combinedLatency = (totalLatencyMs + currentTurn.latencyMs).coerceAtLeast(1L)
+                AiGenerationResult.Success(
+                    text = currentTurn.text,
+                    modelId = currentTurn.modelId,
+                    latencyMs = combinedLatency,
+                )
+            }
+            is AiToolTurnResult.FunctionCalls -> {
+                AiGenerationResult.Success(
+                    text = "Done.",
+                    modelId = currentTurn.modelId,
+                    latencyMs = (totalLatencyMs + currentTurn.latencyMs).coerceAtLeast(1L),
+                )
+            }
+            is AiToolTurnResult.Failure -> AiGenerationResult.Failure(currentTurn.error)
+        }
+
+        when (finalResult) {
+            is AiGenerationResult.Success -> {
+                val now = System.currentTimeMillis()
+                _state.update {
+                    it.copy(
+                        status = ConnectionStatus.Connected(
+                            activeModel = finalResult.modelId,
+                            latencyMs = finalResult.latencyMs,
+                            verifiedAtMillis = now,
+                        ),
+                        isNetworkAvailable = true,
+                        lastLatencyMs = finalResult.latencyMs,
+                        lastCheckedAtMillis = now,
+                    )
+                }
+            }
+            is AiGenerationResult.Failure -> {
+                val shouldUpdateConnectionStatus = when (finalResult.error) {
+                    is AiError.MissingApiKey,
+                    is AiError.InvalidApiKey,
+                    is AiError.QuotaExceeded,
+                    is AiError.NetworkUnavailable -> true
+                    is AiError.ParseError,
+                    is AiError.ClientError -> false
+                    is AiError.Timeout,
+                    is AiError.RateLimited,
+                    is AiError.ServerError -> _state.value.status !is ConnectionStatus.Connected
+                }
+                if (shouldUpdateConnectionStatus) {
+                    _state.update { it.copy(status = ConnectionStatus.DegradedOrError(finalResult.error)) }
+                }
+            }
+        }
+        return finalResult
+    }
+
+    suspend fun synthesizeSpeech(
+        text: String,
+        voiceName: String = AiProvider.DEFAULT_FEMALE_TTS_VOICE,
+    ): AiTtsResult {
+        val apiKey = runOffMainThread { keyStore.getApiKey(provider.providerId.id) }
+        if (apiKey.isNullOrBlank()) {
+            return AiTtsResult.Failure(AiError.MissingApiKey())
+        }
+        if (!_state.value.isNetworkAvailable) {
+            return AiTtsResult.Failure(AiError.NetworkUnavailable("Offline"))
+        }
+        return runCatching {
+            provider.synthesizeSpeech(
+                apiKey = apiKey,
+                text = text,
+                voiceName = voiceName,
+                modelId = AiProvider.DEFAULT_TTS_MODEL_ID,
+            )
+        }.getOrElse { err ->
+            AiTtsResult.Failure(AiError.NetworkUnavailable(err.message ?: "TTS synthesis failed."))
+        }
+    }
+
     fun currentApiKeyOrNull(): String? = keyStore.getApiKey(provider.providerId.id)
 
     fun userProfileContextNote(): String? = userProfileStore?.buildSystemContextNote()
@@ -621,8 +907,43 @@ class ConnectionManager(
         }
     }
 
+    private fun pickInitialRequestModel(stateSnapshot: ConnectionUiState, storedModel: String): String {
+        val normalizedStored = if (GeminiApiClient.isNonConversationalModel(storedModel)) {
+            resolveSelectedModel(storedModel)
+        } else {
+            storedModel
+        }
+        if (stateSnapshot.discoveredRemoteModels.contains(normalizedStored)) {
+            return normalizedStored
+        }
+        val cachedRemote = stateSnapshot.resolvedRemoteModel
+            ?.takeIf { it.isNotBlank() && !GeminiApiClient.isNonConversationalModel(it) }
+        return cachedRemote ?: normalizedStored
+    }
+
+    private fun resolveCachedRemoteCandidate(activeModel: String, supportedIds: List<String>): String? =
+        activeModel
+            .takeIf { it.isNotBlank() && it !in supportedIds && !GeminiApiClient.isNonConversationalModel(it) }
+
+    private suspend fun <T> runOffMainThread(block: suspend () -> T): T {
+        val explicit = ioDispatcher
+        if (explicit != null) {
+            return withContext(explicit) { block() }
+        }
+        val onMainThread = runCatching {
+            val looper = android.os.Looper.myLooper()
+            looper != null && looper == android.os.Looper.getMainLooper()
+        }.getOrDefault(false)
+        return if (onMainThread) {
+            withContext(Dispatchers.IO) { block() }
+        } else {
+            block()
+        }
+    }
+
     private companion object {
         const val PREFS_NAME = "nexio_connection_prefs"
         const val KEY_SELECTED_MODEL = "selected_model_id"
+        const val KEY_RESOLVED_REMOTE_MODEL = "resolved_remote_model_id"
     }
 }

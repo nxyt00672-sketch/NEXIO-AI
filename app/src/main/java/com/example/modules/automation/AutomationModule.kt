@@ -481,6 +481,10 @@ class AutomationModule(
                 request.direction.label to "Performs a single ${request.direction.label.lowercase()} swipe gesture on screen."
             is UiActionRequest.Navigate ->
                 "Navigate: ${request.action.label}" to "Triggers Android ${request.action.label} global navigation."
+            is UiActionRequest.TypeText -> {
+                val preview = request.text.trim().take(32)
+                "Type text" to "Types \"$preview\" into the focused non-password input field."
+            }
         }
 
         _state.update {

@@ -19,6 +19,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 data class YouTubeIdeaSuggestion(
     val title: String,
@@ -304,6 +306,9 @@ class YouTubeAutomationModule(
 
     private var batchJob: Job? = null
     private var lastPersistJob: Job? = null
+    private val storeSyncMutex = Mutex()
+    @Volatile
+    private var stateMutationEpoch: Long = 0L
     @Volatile
     private var pauseRequested: Boolean = false
 
@@ -313,17 +318,28 @@ class YouTubeAutomationModule(
     init {
         if (queueStore != null) {
             scope.launch {
-                syncFromStore()
+                syncFromStore(overwriteExisting = false)
             }
         }
     }
 
     suspend fun syncFromStore() {
+        syncFromStore(overwriteExisting = true)
+    }
+
+    private suspend fun syncFromStore(overwriteExisting: Boolean) {
         val store = queueStore ?: return
-        val snapshot = store.loadSnapshot()
-        if (snapshot.youtubeQueue.isNotEmpty()) {
-            _state.update { current ->
-                current.copy(queueItems = snapshot.youtubeQueue)
+        storeSyncMutex.withLock {
+            if (!overwriteExisting && stateMutationEpoch > 0L) return@withLock
+            if (overwriteExisting) {
+                lastPersistJob?.join()
+            }
+            val startEpoch = stateMutationEpoch
+            val snapshot = store.loadSnapshot()
+            if (snapshot.youtubeQueue.isNotEmpty() && (overwriteExisting || stateMutationEpoch == startEpoch)) {
+                _state.update { current ->
+                    current.copy(queueItems = snapshot.youtubeQueue)
+                }
             }
         }
     }
@@ -1165,6 +1181,7 @@ class YouTubeAutomationModule(
     }
 
     private fun persistQueue(items: List<YouTubeContentItem>) {
+        stateMutationEpoch++
         val store = queueStore ?: return
         val previous = lastPersistJob
         lastPersistJob = scope.launch {

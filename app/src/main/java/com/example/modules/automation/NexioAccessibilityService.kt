@@ -3,12 +3,21 @@ package com.example.modules.automation
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
+import android.os.Build
+import android.os.Bundle
+import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import kotlinx.coroutines.suspendCancellableCoroutine
+import java.io.ByteArrayOutputStream
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.resume
+import kotlin.math.max
+import kotlin.math.roundToInt
 
 enum class AccessibilityStatus(val label: String) {
     ENABLED("Enabled"),
@@ -54,6 +63,7 @@ sealed interface UiActionRequest {
     data class TapCoordinate(val x: Float, val y: Float) : UiActionRequest
     data class Scroll(val direction: ScrollDirection) : UiActionRequest
     data class Navigate(val action: NavigationAction) : UiActionRequest
+    data class TypeText(val text: String) : UiActionRequest
 }
 
 data class PendingUiAction(
@@ -227,6 +237,47 @@ object AccessibilityBridge {
         }
         service.executeApprovedActionInternal(request, onResult)
     }
+
+    suspend fun executeApprovedActionSuspend(request: UiActionRequest): Pair<Boolean, String> =
+        suspendCancellableCoroutine { cont ->
+            executeApprovedAction(request) { ok, msg ->
+                if (cont.isActive) {
+                    cont.resume(ok to msg)
+                }
+            }
+        }
+
+    fun captureScreenJpeg(
+        maxDimensionPx: Int = 768,
+        quality: Int = 72,
+        onResult: (Result<ByteArray>) -> Unit,
+    ) {
+        val service = activeService
+        if (service == null) {
+            onResult(Result.failure(IllegalStateException("NEXIO Accessibility Service is not enabled.")))
+            return
+        }
+        if (pausedByStop.get()) {
+            onResult(Result.failure(IllegalStateException("Emergency stop active — screen capture paused.")))
+            return
+        }
+        service.captureScreenJpegInternal(
+            maxDimensionPx = maxDimensionPx,
+            quality = quality,
+            onResult = onResult,
+        )
+    }
+
+    suspend fun captureScreenJpegSuspend(
+        maxDimensionPx: Int = 768,
+        quality: Int = 72,
+    ): Result<ByteArray> = suspendCancellableCoroutine { cont ->
+        captureScreenJpeg(maxDimensionPx, quality) { res ->
+            if (cont.isActive) {
+                cont.resume(res)
+            }
+        }
+    }
 }
 
 /**
@@ -394,11 +445,136 @@ class NexioAccessibilityService : AccessibilityService() {
                         }
                     }
                 }
+
+                is UiActionRequest.TypeText -> {
+                    val textToType = request.text
+                    if (textToType.isEmpty()) {
+                        onResult(false, "Nothing to type.")
+                        return@runCatching
+                    }
+                    val root = rootInActiveWindow
+                    if (root == null) {
+                        onResult(false, "No active window available to type text.")
+                        return@runCatching
+                    }
+                    val editable = findEditableNonSensitiveNode(root)
+                    if (editable == null) {
+                        onResult(false, "No non-sensitive editable text field found on screen.")
+                        return@runCatching
+                    }
+                    val labelHint = "${editable.contentDescription ?: ""} ${editable.viewIdResourceName ?: ""} ${safeHintText(editable)}"
+                    if (AccessibilityNodeParser.isSensitiveField(editable.isPassword, labelHint)) {
+                        onResult(false, "Refused typing into a password or sensitive field for safety.")
+                        return@runCatching
+                    }
+                    editable.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                    val args = Bundle().apply {
+                        putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, textToType)
+                    }
+                    val typed = editable.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                    onResult(
+                        typed,
+                        if (typed) "Typed text into active field." else "Field did not accept accessibility text input.",
+                    )
+                }
             }
         }.onFailure { err ->
             onResult(false, err.message ?: "Accessibility action failed safely.")
         }
     }
+
+    internal fun captureScreenJpegInternal(
+        maxDimensionPx: Int = 768,
+        quality: Int = 72,
+        onResult: (Result<ByteArray>) -> Unit,
+    ) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            onResult(Result.failure(UnsupportedOperationException("Screen Look screenshots require Android 11 or newer.")))
+            return
+        }
+        runCatching {
+            takeScreenshot(
+                Display.DEFAULT_DISPLAY,
+                mainExecutor,
+                object : TakeScreenshotCallback {
+                    override fun onSuccess(screenshot: ScreenshotResult) {
+                        val buffer = screenshot.hardwareBuffer
+                        val colorSpace = screenshot.colorSpace
+                        var hwBitmap: Bitmap? = null
+                        var softBitmap: Bitmap? = null
+                        var scaledBitmap: Bitmap? = null
+                        try {
+                            hwBitmap = Bitmap.wrapHardwareBuffer(buffer, colorSpace)
+                            if (hwBitmap == null) {
+                                onResult(Result.failure(IllegalStateException("Empty hardware screenshot.")))
+                                return
+                            }
+                            softBitmap = hwBitmap.copy(Bitmap.Config.ARGB_8888, false)
+                            if (softBitmap == null) {
+                                onResult(Result.failure(IllegalStateException("Unable to copy screenshot bitmap.")))
+                                return
+                            }
+                            val maxEdge = max(softBitmap.width, softBitmap.height)
+                            val targetBitmap = if (maxEdge > maxDimensionPx && maxEdge > 0) {
+                                val scale = maxDimensionPx.toFloat() / maxEdge.toFloat()
+                                val targetW = (softBitmap.width * scale).roundToInt().coerceAtLeast(1)
+                                val targetH = (softBitmap.height * scale).roundToInt().coerceAtLeast(1)
+                                Bitmap.createScaledBitmap(softBitmap, targetW, targetH, true).also {
+                                    scaledBitmap = it
+                                }
+                            } else {
+                                softBitmap
+                            }
+                            val baos = ByteArrayOutputStream()
+                            targetBitmap.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(40, 90), baos)
+                            onResult(Result.success(baos.toByteArray()))
+                        } catch (t: Throwable) {
+                            onResult(Result.failure(t))
+                        } finally {
+                            runCatching { buffer.close() }
+                            runCatching { scaledBitmap?.takeIf { it !== softBitmap }?.recycle() }
+                            runCatching { softBitmap?.recycle() }
+                            runCatching { hwBitmap?.recycle() }
+                        }
+                    }
+
+                    override fun onFailure(errorCode: Int) {
+                        onResult(Result.failure(IllegalStateException("Accessibility screenshot error ($errorCode).")))
+                    }
+                },
+            )
+        }.onFailure { err ->
+            onResult(Result.failure(err))
+        }
+    }
+
+    private fun findEditableNonSensitiveNode(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        val focused = runCatching { root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }.getOrNull()
+        if (focused != null && focused.isEditable && !focused.isPassword) {
+            return focused
+        }
+        fun walk(node: AccessibilityNodeInfo?, depth: Int): AccessibilityNodeInfo? {
+            if (node == null || depth > MAX_TREE_DEPTH) return null
+            val hint = "${node.contentDescription ?: ""} ${node.viewIdResourceName ?: ""} ${safeHintText(node)}"
+            if (node.isEditable && !AccessibilityNodeParser.isSensitiveField(node.isPassword, hint)) {
+                return node
+            }
+            for (i in 0 until node.childCount) {
+                val child = runCatching { node.getChild(i) }.getOrNull()
+                val found = walk(child, depth + 1)
+                if (found != null) return found
+            }
+            return null
+        }
+        return walk(root, 0)
+    }
+
+    private fun safeHintText(node: AccessibilityNodeInfo): String =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            node.hintText?.toString().orEmpty()
+        } else {
+            ""
+        }
 
     private fun findLiveNodeMatching(
         node: AccessibilityNodeInfo?,

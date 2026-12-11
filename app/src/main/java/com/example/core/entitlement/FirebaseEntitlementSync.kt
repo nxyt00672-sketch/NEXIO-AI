@@ -28,11 +28,13 @@ import com.google.firebase.firestore.MetadataChanges
 import com.google.firebase.firestore.Source
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 import java.util.Date
 import kotlin.coroutines.resume
@@ -72,16 +74,19 @@ internal fun handleFirestoreError(
     Log.e("FirestoreError", payload.toString(), exception)
 }
 
-internal suspend fun <T> Task<T>.awaitTask(): T = suspendCancellableCoroutine { cont ->
-    addOnCompleteListener { task ->
-        if (task.isCanceled) {
-            cont.cancel()
-        } else {
-            val err = task.exception
-            if (err != null) {
-                cont.resumeWithException(err)
+internal suspend fun <T> Task<T>.awaitTask(timeoutMs: Long = 15_000L): T = withTimeout(timeoutMs) {
+    suspendCancellableCoroutine { cont ->
+        addOnCompleteListener { task ->
+            if (!cont.isActive) return@addOnCompleteListener
+            if (task.isCanceled) {
+                cont.cancel()
             } else {
-                cont.resume(task.result)
+                val err = task.exception
+                if (err != null) {
+                    cont.resumeWithException(err)
+                } else {
+                    cont.resume(task.result)
+                }
             }
         }
     }
@@ -361,6 +366,8 @@ class FirestoreEntitlementRepository(
                 deviceIds = updatedDevices,
                 lastCode = snap.getString("lastCode"),
             )
+        } catch (_: TimeoutCancellationException) {
+            ServerEntitlementSyncOutcome.Failure("Server check timed out. Check internet and tap Retry.")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -451,6 +458,8 @@ class FirestoreEntitlementRepository(
             }.awaitTask()
 
             txResult
+        } catch (_: TimeoutCancellationException) {
+            CodeRedeemOutcome.Failure("Code verification timed out. Check connection and try again.")
         } catch (e: CancellationException) {
             throw e
         } catch (e: RedeemAbortException) {

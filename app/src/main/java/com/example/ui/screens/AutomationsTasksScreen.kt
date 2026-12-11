@@ -498,95 +498,101 @@ fun AutomationsTasksScreen(
             }
 
             item {
-                NexioGlassCard {
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Icon(Icons.Rounded.Translate, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                            Text("Live Translator", style = MaterialTheme.typography.titleMedium)
-                        }
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            TranslationDirection.entries.forEach { dir ->
-                                FilterChip(
-                                    selected = automationState.translationDirection == dir,
-                                    onClick = { onSelectTranslationDirection(dir) },
-                                    label = { Text(dir.label) },
-                                    modifier = Modifier.testTag("translate_dir_${dir.name.lowercase()}"),
+                ModuleErrorBoundary(
+                    moduleName = "Automation Tools",
+                    errorMessage = automationState.moduleError,
+                    onRecover = onClearAutomationError,
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        NexioGlassCard {
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Icon(Icons.Rounded.Translate, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                                    Text("Live Translator", style = MaterialTheme.typography.titleMedium)
+                                }
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    TranslationDirection.entries.forEach { dir ->
+                                        FilterChip(
+                                            selected = automationState.translationDirection == dir,
+                                            onClick = { onSelectTranslationDirection(dir) },
+                                            label = { Text(dir.label) },
+                                            modifier = Modifier.testTag("translate_dir_${dir.name.lowercase()}"),
+                                        )
+                                    }
+                                }
+                                OutlinedTextField(
+                                    value = automationState.translationInput,
+                                    onValueChange = onUpdateTranslationInput,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("translation_input"),
+                                    label = { Text("Hindi, English, or Hinglish text") },
+                                    maxLines = 3,
                                 )
+                                Button(
+                                    onClick = onRunTranslation,
+                                    enabled = automationState.translationInput.isNotBlank() && !automationState.isTranslating,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .testTag("run_translation_button"),
+                                ) {
+                                    Text(if (automationState.isTranslating) "Translating…" else "Translate")
+                                }
+                                if (automationState.translationOutput.isNotBlank()) {
+                                    Text(
+                                        text = automationState.translationOutput,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                }
                             }
                         }
-                        OutlinedTextField(
-                            value = automationState.translationInput,
-                            onValueChange = onUpdateTranslationInput,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("translation_input"),
-                            label = { Text("Hindi, English, or Hinglish text") },
-                            maxLines = 3,
-                        )
-                        Button(
-                            onClick = onRunTranslation,
-                            enabled = automationState.translationInput.isNotBlank() && !automationState.isTranslating,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .defaultMinSize(minHeight = 48.dp)
-                                .testTag("run_translation_button"),
-                        ) {
-                            Text(if (automationState.isTranslating) "Translating…" else "Translate")
-                        }
-                        if (automationState.translationOutput.isNotBlank()) {
-                            Text(
-                                text = automationState.translationOutput,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurface,
-                            )
-                        }
-                    }
-                }
-            }
 
-            item {
-                NexioGlassCard {
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Icon(Icons.Rounded.Code, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                            Text("Dev Assistant", style = MaterialTheme.typography.titleMedium)
-                        }
-                        OutlinedTextField(
-                            value = automationState.codingPrompt,
-                            onValueChange = onUpdateCodingPrompt,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("coding_prompt_input"),
-                            label = { Text("Ask a Kotlin or Android question") },
-                            maxLines = 3,
-                        )
-                        Button(
-                            onClick = onRunCodingAssistant,
-                            enabled = automationState.codingPrompt.isNotBlank() && !automationState.isCodingBusy,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .defaultMinSize(minHeight = 48.dp)
-                                .testTag("run_coding_button"),
-                        ) {
-                            Text(if (automationState.isCodingBusy) "Thinking…" else "Ask Dev Assistant")
-                        }
-                        if (automationState.codingOutput.isNotBlank()) {
-                            Text(
-                                text = automationState.codingOutput,
-                                style = MaterialTheme.typography.bodySmall,
-                            )
+                        NexioGlassCard {
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Icon(Icons.Rounded.Code, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                                    Text("Dev Assistant", style = MaterialTheme.typography.titleMedium)
+                                }
+                                OutlinedTextField(
+                                    value = automationState.codingPrompt,
+                                    onValueChange = onUpdateCodingPrompt,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("coding_prompt_input"),
+                                    label = { Text("Ask a Kotlin or Android question") },
+                                    maxLines = 3,
+                                )
+                                Button(
+                                    onClick = onRunCodingAssistant,
+                                    enabled = automationState.codingPrompt.isNotBlank() && !automationState.isCodingBusy,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .testTag("run_coding_button"),
+                                ) {
+                                    Text(if (automationState.isCodingBusy) "Thinking…" else "Ask Dev Assistant")
+                                }
+                                if (automationState.codingOutput.isNotBlank()) {
+                                    Text(
+                                        text = automationState.codingOutput,
+                                        style = MaterialTheme.typography.bodySmall,
+                                    )
+                                }
+                            }
                         }
                     }
                 }

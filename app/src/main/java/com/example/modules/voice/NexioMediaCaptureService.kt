@@ -64,14 +64,23 @@ class NexioMediaCaptureService : Service() {
 
         ensureChannel()
         val notification = buildNotification()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        val fgStarted = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+            true
+        }.getOrDefault(false)
+
+        if (!fgStarted) {
+            MediaCaptureConsentHolder.clear()
+            stopSelf()
+            return START_NOT_STICKY
         }
 
         val consentIntent = MediaCaptureConsentHolder.consentData
@@ -81,6 +90,10 @@ class NexioMediaCaptureService : Service() {
                 val mgr = getSystemService(MediaProjectionManager::class.java)
                 MediaCaptureConsentHolder.activeProjection =
                     mgr?.getMediaProjection(consentCode, consentIntent)
+            }.onFailure {
+                MediaCaptureConsentHolder.clear()
+                stopProjectionAndSelf()
+                return START_NOT_STICKY
             }
         }
         return START_NOT_STICKY

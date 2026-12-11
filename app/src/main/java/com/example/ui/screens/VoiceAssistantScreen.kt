@@ -40,6 +40,8 @@ import androidx.compose.material.icons.rounded.PanTool
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
@@ -79,6 +81,7 @@ import com.example.core.ai.ConnectionUiState
 import com.example.core.entitlement.EntitlementState
 import com.example.core.entitlement.FeatureGate
 import com.example.core.ui.ModuleErrorBoundary
+import com.example.modules.character.CharacterState
 import com.example.modules.ownervoice.OwnerEnrollmentStatus
 import com.example.modules.ownervoice.OwnerGateDecision
 import com.example.modules.ownervoice.OwnerVoiceState
@@ -105,6 +108,8 @@ fun VoiceAssistantScreen(
     voiceState: VoiceUiState,
     ownerVoiceState: OwnerVoiceState,
     orbState: OrbUiState = OrbUiState(),
+    characterState: CharacterState = CharacterState(),
+    onClearCharacterError: () -> Unit = {},
     onUpdateMicPermission: (Boolean) -> Unit,
     onStartLiveSession: () -> Unit,
     onStopLiveSession: () -> Unit,
@@ -134,6 +139,10 @@ fun VoiceAssistantScreen(
     onSelectCompanionMode: (CompanionMode) -> Boolean = { true },
     onSetSystemAudioCaptureEnabled: (Boolean) -> Boolean = { false },
     onSystemAudioConsentResult: (Int, Intent?) -> Unit = { _, _ -> },
+    onToggleMute: () -> Unit = {},
+    onStartScreenLook: () -> Unit = {},
+    onStopScreenLook: () -> Unit = {},
+    onConfirmToolAction: (Boolean) -> Unit = {},
     onOpenLicenseDialog: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
@@ -259,80 +268,86 @@ fun VoiceAssistantScreen(
 
             // 1. Live Voice Orb Stage & Floating Orb Toggle
             item {
-                NexioGlassCard(
-                    accentBorder = when (voiceState.sessionPhase) {
-                        LiveSessionPhase.LISTENING, LiveSessionPhase.SPEAKING -> nexioColors.cyanGlow.copy(alpha = 0.55f)
-                        LiveSessionPhase.THINKING -> nexioColors.violetGlow.copy(alpha = 0.55f)
-                        else -> null
-                    },
+                ModuleErrorBoundary(
+                    moduleName = "CharacterModule",
+                    errorMessage = characterState.moduleError,
+                    onRecover = onClearCharacterError,
                 ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 18.dp, vertical = 16.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    NexioGlassCard(
+                        accentBorder = when (voiceState.sessionPhase) {
+                            LiveSessionPhase.LISTENING, LiveSessionPhase.SPEAKING -> nexioColors.cyanGlow.copy(alpha = 0.55f)
+                            LiveSessionPhase.THINKING -> nexioColors.violetGlow.copy(alpha = 0.55f)
+                            else -> null
+                        },
                     ) {
-                        OrbView(
-                            phase = voiceState.sessionPhase,
-                            inputAmplitude = voiceState.inputAmplitude,
-                            outputAmplitude = voiceState.outputAmplitude,
-                            size = 128.dp,
-                            modifier = Modifier.testTag("voice_orb_stage"),
-                        )
-
-                        Text(
-                            text = when (voiceState.sessionPhase) {
-                                LiveSessionPhase.CONNECTING -> "Connecting…"
-                                LiveSessionPhase.LISTENING -> "Listening…"
-                                LiveSessionPhase.THINKING -> "Thinking…"
-                                LiveSessionPhase.SPEAKING -> "Speaking…"
-                                LiveSessionPhase.RECONNECTING -> "Reconnecting…"
-                                LiveSessionPhase.ERROR -> "Voice paused"
-                                LiveSessionPhase.IDLE -> "NEXIO Orb"
-                            },
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onSurface,
-                        )
-                        Text(
-                            text = "Warm natural voice · Interrupt anytime · ~30 fps battery safe",
-                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.5.sp),
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-
-                        Surface(
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = CircleShape,
-                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.48f),
-                            border = BorderStroke(1.dp, nexioColors.glassBorder.copy(alpha = 0.55f)),
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 18.dp, vertical = 16.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 14.dp, vertical = 6.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
+                            OrbView(
+                                phase = voiceState.sessionPhase,
+                                inputAmplitude = voiceState.inputAmplitude,
+                                outputAmplitude = voiceState.outputAmplitude,
+                                size = 128.dp,
+                                modifier = Modifier.testTag("voice_orb_stage"),
+                            )
+
+                            Text(
+                                text = when (voiceState.sessionPhase) {
+                                    LiveSessionPhase.CONNECTING -> "Connecting…"
+                                    LiveSessionPhase.LISTENING -> "Listening…"
+                                    LiveSessionPhase.THINKING -> "Thinking…"
+                                    LiveSessionPhase.SPEAKING -> "Speaking…"
+                                    LiveSessionPhase.RECONNECTING -> "Reconnecting…"
+                                    LiveSessionPhase.ERROR -> "Voice paused"
+                                    LiveSessionPhase.IDLE -> "NEXIO Orb"
+                                },
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            Text(
+                                text = "Warm natural voice · Interrupt anytime · ~30 fps battery safe",
+                                style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.5.sp),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+
+                            Surface(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.48f),
+                                border = BorderStroke(1.dp, nexioColors.glassBorder.copy(alpha = 0.55f)),
                             ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = "Floating Orb",
-                                        style = MaterialTheme.typography.labelLarge,
-                                    )
-                                    Text(
-                                        text = orbState.statusNote ?: if (orbState.orbEnabled) {
-                                            "Active on screen · Tap orb to talk"
-                                        } else {
-                                            "Show NEXIO Orb over other apps"
-                                        },
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 6.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "Floating Orb",
+                                            style = MaterialTheme.typography.labelLarge,
+                                        )
+                                        Text(
+                                            text = orbState.statusNote ?: if (orbState.orbEnabled) {
+                                                "Active on screen · Tap orb to talk"
+                                            } else {
+                                                "Show NEXIO Orb over other apps"
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    Switch(
+                                        checked = orbState.orbEnabled,
+                                        onCheckedChange = onToggleOrb,
+                                        modifier = Modifier.testTag("voice_floating_orb_switch"),
                                     )
                                 }
-                                Switch(
-                                    checked = orbState.orbEnabled,
-                                    onCheckedChange = onToggleOrb,
-                                    modifier = Modifier.testTag("voice_floating_orb_switch"),
-                                )
                             }
                         }
                     }
@@ -522,6 +537,126 @@ fun VoiceAssistantScreen(
                                     )
                                     Spacer(modifier = Modifier.size(6.dp))
                                     Text("Interrupt")
+                                }
+
+                                if (voiceState.liveSessionActive) {
+                                    FilledTonalButton(
+                                        onClick = onToggleMute,
+                                        modifier = Modifier
+                                            .defaultMinSize(minHeight = 48.dp)
+                                            .testTag("voice_mute_button"),
+                                    ) {
+                                        Icon(
+                                            imageVector = if (voiceState.isMuted) {
+                                                Icons.Rounded.MicOff
+                                            } else {
+                                                Icons.Rounded.Mic
+                                            },
+                                            contentDescription = if (voiceState.isMuted) {
+                                                "Unmute microphone"
+                                            } else {
+                                                "Mute microphone"
+                                            },
+                                            modifier = Modifier.size(17.dp),
+                                        )
+                                        Spacer(modifier = Modifier.size(6.dp))
+                                        Text(if (voiceState.isMuted) "Unmute" else "Mute")
+                                    }
+
+                                    val screenLookUnlocked = entitlementState.hasAccess(FeatureGate.SCREEN_READING)
+                                    if (!screenLookUnlocked) {
+                                        LockedFeatureChip(
+                                            label = "Screen Look · Pro",
+                                            onClick = onOpenLicenseDialog,
+                                            modifier = Modifier.testTag("voice_screen_look_button"),
+                                        )
+                                    } else {
+                                        FilledTonalButton(
+                                            onClick = {
+                                                if (voiceState.screenLookActive) {
+                                                    onStopScreenLook()
+                                                } else {
+                                                    onStartScreenLook()
+                                                }
+                                            },
+                                            modifier = Modifier
+                                                .defaultMinSize(minHeight = 48.dp)
+                                                .testTag("voice_screen_look_button"),
+                                        ) {
+                                            Icon(
+                                                imageVector = if (voiceState.screenLookActive) {
+                                                    Icons.Rounded.VisibilityOff
+                                                } else {
+                                                    Icons.Rounded.Visibility
+                                                },
+                                                contentDescription = if (voiceState.screenLookActive) {
+                                                    "Stop Screen Look"
+                                                } else {
+                                                    "Start Screen Look"
+                                                },
+                                                modifier = Modifier.size(17.dp),
+                                            )
+                                            Spacer(modifier = Modifier.size(6.dp))
+                                            Text(if (voiceState.screenLookActive) "Stop Look" else "Screen Look")
+                                        }
+                                    }
+                                }
+                            }
+
+                            voiceState.screenLookThermalNote?.let { thermalNote ->
+                                Text(
+                                    text = thermalNote,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = nexioColors.warning,
+                                )
+                            }
+
+                            voiceState.pendingToolConfirmation?.let { pending ->
+                                Surface(
+                                    shape = MaterialTheme.shapes.medium,
+                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                                    border = BorderStroke(1.dp, nexioColors.warning.copy(alpha = 0.6f)),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("voice_tool_confirmation_card"),
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Text(
+                                            text = pending.title,
+                                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                        )
+                                        Text(
+                                            text = pending.description,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            OutlinedButton(
+                                                onClick = { onConfirmToolAction(false) },
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .defaultMinSize(minHeight = 48.dp)
+                                                    .testTag("voice_tool_cancel_button"),
+                                            ) {
+                                                Text("Cancel")
+                                            }
+                                            Button(
+                                                onClick = { onConfirmToolAction(true) },
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .defaultMinSize(minHeight = 48.dp)
+                                                    .testTag("voice_tool_confirm_button"),
+                                            ) {
+                                                Text("Confirm")
+                                            }
+                                        }
+                                    }
                                 }
                             }
 

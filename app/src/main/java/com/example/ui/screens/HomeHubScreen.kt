@@ -127,6 +127,7 @@ fun HomeHubScreen(
     onSpeakChatMessage: (ChatMessage) -> Unit = {},
     onStopSpeaking: () -> Unit = {},
     onSelectCompanionMode: (CompanionMode) -> Boolean = { true },
+    onConfirmToolAction: (Boolean) -> Unit = {},
     onOpenLicenseDialog: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
@@ -381,6 +382,51 @@ fun HomeHubScreen(
                                         )
                                     }
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+
+            chatState.pendingToolConfirmation?.let { pending ->
+                NexioGlassCard(
+                    accentBorder = nexioColors.warning.copy(alpha = 0.65f),
+                    modifier = Modifier.testTag("chat_tool_confirmation_card"),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = pending.title,
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                        )
+                        Text(
+                            text = pending.description,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick = { onConfirmToolAction(false) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("chat_tool_cancel_button"),
+                            ) {
+                                Text("Cancel")
+                            }
+                            Button(
+                                onClick = { onConfirmToolAction(true) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("chat_tool_confirm_button"),
+                            ) {
+                                Text("Confirm")
                             }
                         }
                     }

@@ -8,6 +8,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.core.ai.CompanionMode
 import com.example.core.ai.ConnectionManager
 import com.example.core.ai.ConnectionUiState
+import com.example.core.crash.NexioCrashRecoveryStore
 import com.example.core.entitlement.CodeRedeemOutcome
 import com.example.core.entitlement.EntitlementManager
 import com.example.core.entitlement.EntitlementState
@@ -29,6 +30,7 @@ import com.example.modules.automation.YouTubeAutomationModule
 import com.example.modules.automation.YouTubeAutomationUiState
 import com.example.modules.character.CharacterModule
 import com.example.modules.character.CharacterState
+import com.example.modules.chat.ChatLanguageMode
 import com.example.modules.chat.ChatModule
 import com.example.modules.chat.ChatUiState
 import com.example.modules.ownervoice.OwnerVoiceModule
@@ -38,6 +40,7 @@ import com.example.modules.taskagent.TaskAgentUiState
 import com.example.modules.voice.OrbController
 import com.example.modules.voice.OrbOverlayService
 import com.example.modules.voice.OrbUiState
+import com.example.modules.voice.VoiceLanguage
 import com.example.modules.voice.VoiceModule
 import com.example.modules.voice.VoiceUiState
 import com.example.ui.theme.AccentPreset
@@ -68,6 +71,7 @@ class MainViewModel(
     val automationRulesEngine: AutomationRulesEngine,
     val automationPresetsManager: AutomationPresetsManager,
     val taskAgentModule: TaskAgentModule,
+    private val crashRecoveryStore: NexioCrashRecoveryStore? = null,
 ) : ViewModel() {
 
     val themeState: StateFlow<ThemeState> = themeController.state
@@ -84,6 +88,8 @@ class MainViewModel(
     val automationRulesState: StateFlow<AutomationRulesUiState> = automationRulesEngine.state
     val automationPresetsState: StateFlow<AutomationPresetsUiState> = automationPresetsManager.state
     val taskAgentState: StateFlow<TaskAgentUiState> = taskAgentModule.state
+    val recoveredCrashLog: StateFlow<String?> =
+        crashRecoveryStore?.recoveredCrashLog ?: MutableStateFlow(null)
 
     private val _showBrandIntro = MutableStateFlow(true)
     val showBrandIntro: StateFlow<Boolean> = _showBrandIntro.asStateFlow()
@@ -116,6 +122,10 @@ class MainViewModel(
 
     fun replayBrandIntro() {
         _showBrandIntro.value = true
+    }
+
+    fun dismissRecoveredCrashLog() {
+        crashRecoveryStore?.dismissRecoveredCrash()
     }
 
     fun saveUserProfile(
@@ -322,6 +332,28 @@ class MainViewModel(
         return chatOk && voiceOk
     }
 
+    fun selectLanguageEverywhere(chatMode: ChatLanguageMode) {
+        chatModule.setLanguageMode(chatMode)
+        val mappedVoiceLang = when (chatMode) {
+            ChatLanguageMode.ENGLISH -> VoiceLanguage.ENGLISH
+            ChatLanguageMode.HINDI -> VoiceLanguage.HINDI
+            ChatLanguageMode.AUTO, ChatLanguageMode.HINGLISH -> VoiceLanguage.HINGLISH
+        }
+        voiceModule.setLanguage(mappedVoiceLang)
+    }
+
+    fun toggleVoiceMute() = voiceModule.toggleMute()
+    fun setVoiceMuted(muted: Boolean) = voiceModule.setMuted(muted)
+    fun startScreenLook() = voiceModule.startScreenLook()
+    fun stopScreenLook() = voiceModule.stopScreenLook()
+    fun confirmVoiceToolAction(confirmed: Boolean) = voiceModule.confirmPendingToolAction(confirmed)
+    fun confirmChatToolAction(confirmed: Boolean) = chatModule.confirmPendingToolAction(confirmed)
+    fun selectLiveModel(modelId: String) = voiceModule.selectLiveModel(modelId)
+    fun selectLiveVoice(voiceName: String) = voiceModule.selectLiveVoice(voiceName)
+    fun setBackgroundLiveEnabled(enabled: Boolean) = voiceModule.setBackgroundLiveEnabled(enabled)
+    fun setLiveIdleTimeoutMinutes(minutes: Int) = voiceModule.setIdleTimeoutMinutes(minutes)
+    fun dismissBatteryOptPrompt() = voiceModule.dismissBatteryOptPrompt()
+
     fun setOrbEnabled(context: Context, enabled: Boolean): OrbToggleOutcome {
         if (!enabled) {
             orbController.setOrbEnabled(false, null)
@@ -373,6 +405,7 @@ class MainViewModel(
         private val automationRulesEngine: AutomationRulesEngine,
         private val automationPresetsManager: AutomationPresetsManager,
         private val taskAgentModule: TaskAgentModule,
+        private val crashRecoveryStore: NexioCrashRecoveryStore? = null,
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -393,6 +426,7 @@ class MainViewModel(
                 automationRulesEngine = automationRulesEngine,
                 automationPresetsManager = automationPresetsManager,
                 taskAgentModule = taskAgentModule,
+                crashRecoveryStore = crashRecoveryStore,
             ) as T
         }
     }

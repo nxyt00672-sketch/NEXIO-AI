@@ -1,6 +1,6 @@
 package com.example.modules.voice
 
-import android.util.Base64
+import com.example.modules.automation.NexioPhoneToolCatalog
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.Types
 import kotlinx.coroutines.CompletableDeferred
@@ -17,17 +17,33 @@ import okio.ByteString
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
+data class LiveFunctionCall(
+    val id: String,
+    val name: String,
+    val args: Map<String, Any?> = emptyMap(),
+)
+
+data class LiveToolResponse(
+    val id: String,
+    val name: String,
+    val response: Map<String, Any?>,
+)
+
 sealed interface LiveServerEvent {
     data class SetupComplete(val modelId: String) : LiveServerEvent
     data class AudioChunk(val pcmBytes: ByteArray, val sampleRateHz: Int = 24_000) : LiveServerEvent
     data class InputTranscript(val text: String) : LiveServerEvent
     data class OutputTranscript(val text: String) : LiveServerEvent
+    data class SessionResumptionUpdate(val handle: String, val resumable: Boolean) : LiveServerEvent
+    data class ToolCall(val calls: List<LiveFunctionCall>) : LiveServerEvent
+    data class ToolCallCancellation(val ids: List<String>) : LiveServerEvent
     data object Interrupted : LiveServerEvent
     data object TurnComplete : LiveServerEvent
     data class Error(
         val message: String,
         val modelUnavailable: Boolean = false,
         val retryable: Boolean = true,
+        val isQuotaOrRateLimit: Boolean = false,
     ) : LiveServerEvent
     data class Closed(val reason: String, val wasClean: Boolean) : LiveServerEvent
 }
@@ -44,12 +60,29 @@ interface LiveAudioTransport {
         voiceName: String = DEFAULT_WARM_FEMALE_VOICE,
     ): Result<String>
 
+    suspend fun connect(
+        apiKey: String,
+        candidateModels: List<String>,
+        systemInstruction: String,
+        voiceName: String = DEFAULT_WARM_FEMALE_VOICE,
+        resumptionHandle: String? = null,
+        tools: List<Map<String, Any>> = NexioPhoneToolCatalog.GEMINI_TOOLS_WRAPPER,
+    ): Result<String> = connect(
+        apiKey = apiKey,
+        candidateModels = candidateModels,
+        systemInstruction = systemInstruction,
+        voiceName = voiceName,
+    )
+
     fun sendAudioChunk(pcm16kMonoBytes: ByteArray): Boolean
     fun sendTextTurn(text: String): Boolean
+    fun sendVideoFrame(jpegBytes: ByteArray): Boolean = false
+    fun sendToolResponse(responses: List<LiveToolResponse>): Boolean = false
     fun disconnect()
 
     companion object {
         const val DEFAULT_WARM_FEMALE_VOICE = "Aoede"
+        val FEMALE_PREBUILT_VOICES = listOf("Aoede", "Kore", "Leda", "Zephyr")
         val DEFAULT_NATIVE_AUDIO_MODELS = listOf(
             "gemini-2.5-flash-native-audio-preview-09-2025",
             "gemini-2.5-flash-native-audio-latest",
@@ -61,12 +94,14 @@ interface LiveAudioTransport {
 }
 
 /**
- * Gemini Multimodal Live API (`BidiGenerateContent`) real-time native-audio WebSocket client.
+ * Gemini Multimodal Live API (`BidiGenerateContent`) real-time native-audio & multimodal WebSocket client.
  *
- * - Streams 16 kHz mono PCM mic/system-audio input continuously via `realtimeInput`.
+ * - Streams 16 kHz mono PCM mic/system-audio and optional Screen Look JPEG frames via `realtimeInput`.
+ * - Enables automatic VAD, context window compression, session resumption handles,
+ *   input/output audio transcription, and phone-action `functionDeclarations`.
  * - Emits streamed 24 kHz native-audio PCM chunks immediately on arrival (<1s response start).
  * - Forwards server `interrupted` barge-in events so playback flushes instantly.
- * - Automatically falls back across native-audio models if an older/preview ID is unavailable.
+ * - Handles HTTP 429 / quota and model-unavailable fallbacks gracefully without logging the API key.
  */
 class GeminiLiveAudioClient(
     private val wsEndpointUrl: String = DEFAULT_WS_ENDPOINT,
@@ -75,7 +110,7 @@ class GeminiLiveAudioClient(
 
     private val client: OkHttpClient = httpClient ?: OkHttpClient.Builder()
         .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(0, TimeUnit.MILLISECONDS) // WebSocket stays open for continuous bidirectional stream
+        .readTimeout(0, TimeUnit.MILLISECONDS)
         .writeTimeout(12, TimeUnit.SECONDS)
         .pingInterval(20, TimeUnit.SECONDS)
         .build()
@@ -85,7 +120,7 @@ class GeminiLiveAudioClient(
         Types.newParameterizedType(Map::class.java, String::class.java, Any::class.java),
     )
 
-    private val _events = MutableSharedFlow<LiveServerEvent>(extraBufferCapacity = 128)
+    private val _events = MutableSharedFlow<LiveServerEvent>(extraBufferCapacity = 160)
     override val events: SharedFlow<LiveServerEvent> = _events.asSharedFlow()
 
     @Volatile
@@ -107,6 +142,22 @@ class GeminiLiveAudioClient(
         candidateModels: List<String>,
         systemInstruction: String,
         voiceName: String,
+    ): Result<String> = connect(
+        apiKey = apiKey,
+        candidateModels = candidateModels,
+        systemInstruction = systemInstruction,
+        voiceName = voiceName,
+        resumptionHandle = null,
+        tools = NexioPhoneToolCatalog.GEMINI_TOOLS_WRAPPER,
+    )
+
+    override suspend fun connect(
+        apiKey: String,
+        candidateModels: List<String>,
+        systemInstruction: String,
+        voiceName: String,
+        resumptionHandle: String?,
+        tools: List<Map<String, Any>>,
     ): Result<String> {
         val trimmedKey = apiKey.trim()
         if (trimmedKey.isEmpty()) {
@@ -118,25 +169,29 @@ class GeminiLiveAudioClient(
             .filter { it.isNotBlank() }
             .distinct()
 
-        var lastErrorMessage = "Unable to connect to Gemini Live Audio."
+        var lastError: Throwable = IllegalStateException("Unable to connect to Gemini Live Audio.")
         for (modelId in orderedModels) {
             val attemptResult = connectSingleModel(
                 apiKey = trimmedKey,
                 modelId = modelId,
                 systemInstruction = systemInstruction,
                 voiceName = voiceName,
+                resumptionHandle = resumptionHandle,
+                tools = tools,
             )
             if (attemptResult.isSuccess) {
                 return attemptResult
             }
             val err = attemptResult.exceptionOrNull()
-            lastErrorMessage = err?.message ?: lastErrorMessage
+            if (err != null) {
+                lastError = err
+            }
             val shouldTryNext = err is ModelUnavailableException
             if (!shouldTryNext) {
-                return Result.failure(IllegalStateException(lastErrorMessage))
+                return Result.failure(lastError)
             }
         }
-        return Result.failure(IllegalStateException(lastErrorMessage))
+        return Result.failure(lastError)
     }
 
     private suspend fun connectSingleModel(
@@ -144,6 +199,8 @@ class GeminiLiveAudioClient(
         modelId: String,
         systemInstruction: String,
         voiceName: String,
+        resumptionHandle: String?,
+        tools: List<Map<String, Any>>,
     ): Result<String> {
         disconnectInternal(emitClosed = false)
         val setupLatch = CompletableDeferred<Result<String>>()
@@ -161,6 +218,8 @@ class GeminiLiveAudioClient(
                         modelId = modelId,
                         systemInstruction = systemInstruction,
                         voiceName = voiceName,
+                        resumptionHandle = resumptionHandle,
+                        tools = tools,
                     )
                     if (!webSocket.send(setupPayload)) {
                         setupLatch.complete(Result.failure(IllegalStateException("Failed to send Live setup frame.")))
@@ -178,17 +237,20 @@ class GeminiLiveAudioClient(
                 override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                     connectedFlag.set(false)
                     if (!setupLatch.isCompleted) {
-                        val isModelErr = isModelUnavailableClose(code, reason)
-                        val msg = classifyCloseReason(code, reason, modelId)
-                        setupLatch.complete(
-                            Result.failure(
-                                if (isModelErr) ModelUnavailableException(msg) else IllegalStateException(msg),
-                            ),
-                        )
+                        val ex = mapCloseToException(code, reason, modelId)
+                        setupLatch.complete(Result.failure(ex))
                     } else {
-                        val msg = reason.ifBlank { "Live session closed ($code)." }
+                        val msg = classifyCloseReason(code, reason, modelId)
+                        val isQuota = isQuotaOrRateLimitMessage(reason)
                         if (code != 1000) {
-                            _events.tryEmit(LiveServerEvent.Error(msg, modelUnavailable = isModelUnavailableClose(code, reason), retryable = true))
+                            _events.tryEmit(
+                                LiveServerEvent.Error(
+                                    message = msg,
+                                    modelUnavailable = isModelUnavailableClose(code, reason),
+                                    retryable = !isUnauthorizedReason(code, reason) && !isQuota,
+                                    isQuotaOrRateLimit = isQuota,
+                                ),
+                            )
                         }
                         _events.tryEmit(LiveServerEvent.Closed(msg, wasClean = code == 1000))
                     }
@@ -197,13 +259,8 @@ class GeminiLiveAudioClient(
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                     connectedFlag.set(false)
                     if (!setupLatch.isCompleted) {
-                        val isModelErr = isModelUnavailableClose(code, reason)
-                        val msg = classifyCloseReason(code, reason, modelId)
-                        setupLatch.complete(
-                            Result.failure(
-                                if (isModelErr) ModelUnavailableException(msg) else IllegalStateException(msg),
-                            ),
-                        )
+                        val ex = mapCloseToException(code, reason, modelId)
+                        setupLatch.complete(Result.failure(ex))
                     } else if (code != 1000) {
                         _events.tryEmit(LiveServerEvent.Closed(reason.ifBlank { "Live closed ($code)" }, wasClean = false))
                     }
@@ -212,20 +269,32 @@ class GeminiLiveAudioClient(
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                     connectedFlag.set(false)
                     val httpCode = response?.code
+                    val rawMsg = t.message.orEmpty()
+                    val isQuotaOrRate = httpCode == 429 || isQuotaOrRateLimitMessage(rawMsg)
+                    val isAuth = httpCode == 401 || httpCode == 403
                     val msg = when {
-                        httpCode == 401 || httpCode == 403 -> "Invalid or unauthorized Gemini API key."
+                        isAuth -> "Invalid or unauthorized Gemini API key."
+                        httpCode == 429 || isQuotaOrRate ->
+                            "Gemini rate limit or quota reached (HTTP 429). Pausing Live safely — try again shortly."
                         httpCode == 404 -> "Live audio model '$modelId' unavailable."
-                        else -> t.message ?: "Live WebSocket connection error."
+                        else -> rawMsg.ifBlank { "Live WebSocket connection error." }
                     }
                     if (!setupLatch.isCompleted) {
-                        val isModelErr = httpCode == 404 || msg.contains("model", ignoreCase = true)
-                        setupLatch.complete(
-                            Result.failure(
-                                if (isModelErr) ModelUnavailableException(msg) else IllegalStateException(msg),
+                        val ex = when {
+                            isQuotaOrRate -> QuotaOrRateLimitException(msg)
+                            isAuth -> UnauthorizedKeyException(msg)
+                            httpCode == 404 || msg.contains("model", ignoreCase = true) -> ModelUnavailableException(msg)
+                            else -> IllegalStateException(msg)
+                        }
+                        setupLatch.complete(Result.failure(ex))
+                    } else {
+                        _events.tryEmit(
+                            LiveServerEvent.Error(
+                                message = msg,
+                                retryable = !isAuth,
+                                isQuotaOrRateLimit = isQuotaOrRate,
                             ),
                         )
-                    } else {
-                        _events.tryEmit(LiveServerEvent.Error(msg, retryable = httpCode != 401 && httpCode != 403))
                     }
                 }
             },
@@ -249,17 +318,17 @@ class GeminiLiveAudioClient(
     }
 
     @Suppress("UNCHECKED_CAST")
-    private fun handleIncomingJson(
+    internal fun handleIncomingJson(
         rawJson: String,
-        modelId: String,
-        setupLatch: CompletableDeferred<Result<String>>,
+        modelId: String = activeModel.orEmpty(),
+        setupLatch: CompletableDeferred<Result<String>>? = null,
     ) {
         val root = runCatching { mapAdapter.fromJson(rawJson) }.getOrNull() ?: return
 
         if (root.containsKey("setupComplete")) {
             connectedFlag.set(true)
             activeModel = modelId
-            if (!setupLatch.isCompleted) {
+            if (setupLatch != null && !setupLatch.isCompleted) {
                 setupLatch.complete(Result.success(modelId))
             }
             _events.tryEmit(LiveServerEvent.SetupComplete(modelId))
@@ -268,18 +337,74 @@ class GeminiLiveAudioClient(
 
         val errObj = root["error"] as? Map<String, Any?>
         if (errObj != null) {
-            val msg = (errObj["message"] as? String).orEmpty().ifBlank { "Gemini Live error." }
-            val modelMissing = isModelUnavailableClose(0, msg)
-            if (!setupLatch.isCompleted) {
-                setupLatch.complete(
-                    Result.failure(
-                        if (modelMissing) ModelUnavailableException(msg) else IllegalStateException(msg),
+            val statusStr = (errObj["status"] as? String).orEmpty()
+            val rawMsg = (errObj["message"] as? String).orEmpty().ifBlank { "Gemini Live error." }
+            val isQuota = statusStr == "RESOURCE_EXHAUSTED" || isQuotaOrRateLimitMessage(rawMsg)
+            val isAuth = statusStr == "UNAUTHENTICATED" || statusStr == "PERMISSION_DENIED"
+            val modelMissing = isModelUnavailableClose(0, rawMsg)
+            val displayMsg = if (isQuota) {
+                "Gemini Live quota or rate limit reached. Try again in a moment."
+            } else {
+                rawMsg
+            }
+            if (setupLatch != null && !setupLatch.isCompleted) {
+                val ex = when {
+                    modelMissing -> ModelUnavailableException(displayMsg)
+                    isQuota -> QuotaOrRateLimitException(displayMsg)
+                    isAuth -> UnauthorizedKeyException(displayMsg)
+                    else -> IllegalStateException(displayMsg)
+                }
+                setupLatch.complete(Result.failure(ex))
+            } else {
+                _events.tryEmit(
+                    LiveServerEvent.Error(
+                        message = displayMsg,
+                        modelUnavailable = modelMissing,
+                        retryable = !isAuth && !isQuota,
+                        isQuotaOrRateLimit = isQuota,
                     ),
                 )
-            } else {
-                _events.tryEmit(LiveServerEvent.Error(msg, modelUnavailable = modelMissing, retryable = true))
             }
             return
+        }
+
+        val resumptionObj = root["sessionResumptionUpdate"] as? Map<String, Any?>
+        if (resumptionObj != null) {
+            val newHandle = (resumptionObj["newHandle"] as? String).orEmpty().trim()
+            val resumable = (resumptionObj["resumable"] as? Boolean) ?: newHandle.isNotEmpty()
+            if (newHandle.isNotEmpty()) {
+                _events.tryEmit(LiveServerEvent.SessionResumptionUpdate(newHandle, resumable))
+            }
+        }
+
+        val toolCallObj = root["toolCall"] as? Map<String, Any?>
+        if (toolCallObj != null) {
+            val rawCalls = (toolCallObj["functionCalls"] as? List<*>)
+                ?.mapNotNull { it as? Map<*, *> }
+                ?: emptyList()
+            val parsedCalls = rawCalls.mapNotNull { callMap ->
+                val name = (callMap["name"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: return@mapNotNull null
+                val id = (callMap["id"] as? String)?.trim().orEmpty().ifBlank { name }
+                val rawArgs = callMap["args"] as? Map<*, *>
+                val args = rawArgs?.entries
+                    ?.mapNotNull { (k, v) -> (k as? String)?.let { it to v } }
+                    ?.toMap()
+                    .orEmpty()
+                LiveFunctionCall(id = id, name = name, args = args)
+            }
+            if (parsedCalls.isNotEmpty()) {
+                _events.tryEmit(LiveServerEvent.ToolCall(parsedCalls))
+            }
+        }
+
+        val toolCancelObj = root["toolCallCancellation"] as? Map<String, Any?>
+        if (toolCancelObj != null) {
+            val rawIds = toolCancelObj["ids"] as? List<*> ?: emptyList<Any?>()
+            val ids = rawIds.mapNotNull { it as? String }
+            if (ids.isNotEmpty()) {
+                _events.tryEmit(LiveServerEvent.ToolCallCancellation(ids))
+            }
         }
 
         val serverContent = root["serverContent"] as? Map<String, Any?> ?: return
@@ -301,7 +426,7 @@ class GeminiLiveAudioClient(
         }
 
         val modelTurn = serverContent["modelTurn"] as? Map<String, Any?>
-        val parts = modelTurn?.get("parts") as? List<Map<String, Any?>>
+        val parts = (modelTurn?.get("parts") as? List<*>)?.mapNotNull { it as? Map<*, *> }
         parts?.forEach { part ->
             val inlineData = part["inlineData"] as? Map<String, Any?>
             val mimeType = (inlineData?.get("mimeType") as? String).orEmpty()
@@ -344,6 +469,32 @@ class GeminiLiveAudioClient(
         return runCatching { ws.send(payload) }.getOrDefault(false)
     }
 
+    override fun sendVideoFrame(jpegBytes: ByteArray): Boolean {
+        val ws = webSocket ?: return false
+        if (!connectedFlag.get() || jpegBytes.isEmpty()) return false
+        val b64 = encodeBase64(jpegBytes)
+        val payload = mapAdapter.toJson(
+            mapOf(
+                "realtimeInput" to mapOf(
+                    "mediaChunks" to listOf(
+                        mapOf(
+                            "mimeType" to "image/jpeg",
+                            "data" to b64,
+                        ),
+                    ),
+                ),
+            ),
+        )
+        return runCatching { ws.send(payload) }.getOrDefault(false)
+    }
+
+    override fun sendToolResponse(responses: List<LiveToolResponse>): Boolean {
+        val ws = webSocket ?: return false
+        if (!connectedFlag.get() || responses.isEmpty()) return false
+        val payload = buildToolResponseJson(responses)
+        return runCatching { ws.send(payload) }.getOrDefault(false)
+    }
+
     override fun sendTextTurn(text: String): Boolean {
         val ws = webSocket ?: return false
         val cleaned = text.trim()
@@ -379,12 +530,30 @@ class GeminiLiveAudioClient(
         }
     }
 
-    private fun buildSetupJson(
+    internal fun buildToolResponseJson(responses: List<LiveToolResponse>): String =
+        mapAdapter.toJson(
+            mapOf(
+                "toolResponse" to mapOf(
+                    "functionResponses" to responses.map { resp ->
+                        mapOf(
+                            "id" to resp.id,
+                            "name" to resp.name,
+                            "response" to resp.response,
+                        )
+                    },
+                ),
+            ),
+        )
+
+    internal fun buildSetupJson(
         modelId: String,
         systemInstruction: String,
         voiceName: String,
+        resumptionHandle: String? = null,
+        tools: List<Map<String, Any>> = NexioPhoneToolCatalog.GEMINI_TOOLS_WRAPPER,
     ): String {
         val fullModel = if (modelId.startsWith("models/")) modelId else "models/$modelId"
+        val cleanVoice = voiceName.trim().ifBlank { LiveAudioTransport.DEFAULT_WARM_FEMALE_VOICE }
         val setup = buildMap<String, Any> {
             put("model", fullModel)
             put(
@@ -393,13 +562,35 @@ class GeminiLiveAudioClient(
                     "responseModalities" to listOf("AUDIO"),
                     "speechConfig" to mapOf(
                         "voiceConfig" to mapOf(
-                            "prebuiltVoiceConfig" to mapOf("voiceName" to voiceName),
+                            "prebuiltVoiceConfig" to mapOf("voiceName" to cleanVoice),
                         ),
                     ),
                 ),
             )
             put("inputAudioTranscription", emptyMap<String, Any>())
             put("outputAudioTranscription", emptyMap<String, Any>())
+            put(
+                "realtimeInputConfig",
+                mapOf(
+                    "automaticActivityDetection" to mapOf("disabled" to false),
+                ),
+            )
+            put(
+                "contextWindowCompression",
+                mapOf("slidingWindow" to emptyMap<String, Any>()),
+            )
+            val cleanHandle = resumptionHandle?.trim().orEmpty()
+            put(
+                "sessionResumption",
+                if (cleanHandle.isNotEmpty()) {
+                    mapOf("handle" to cleanHandle)
+                } else {
+                    emptyMap<String, Any>()
+                },
+            )
+            if (tools.isNotEmpty()) {
+                put("tools", tools)
+            }
             if (systemInstruction.isNotBlank()) {
                 put(
                     "systemInstruction",
@@ -408,6 +599,16 @@ class GeminiLiveAudioClient(
             }
         }
         return mapAdapter.toJson(mapOf("setup" to setup))
+    }
+
+    private fun mapCloseToException(code: Int, reason: String, modelId: String): Throwable {
+        val msg = classifyCloseReason(code, reason, modelId)
+        return when {
+            isModelUnavailableClose(code, reason) -> ModelUnavailableException(msg)
+            isQuotaOrRateLimitMessage(reason) -> QuotaOrRateLimitException(msg)
+            isUnauthorizedReason(code, reason) -> UnauthorizedKeyException(msg)
+            else -> IllegalStateException(msg)
+        }
     }
 
     private fun isModelUnavailableClose(code: Int, reason: String): Boolean {
@@ -419,9 +620,22 @@ class GeminiLiveAudioClient(
             reason.contains("is not supported", ignoreCase = true)
     }
 
+    private fun isUnauthorizedReason(code: Int, reason: String): Boolean =
+        reason.contains("API key", ignoreCase = true) ||
+            (code == 1008 && reason.contains("key", ignoreCase = true))
+
+    private fun isQuotaOrRateLimitMessage(reason: String): Boolean =
+        reason.contains("429", ignoreCase = true) ||
+            reason.contains("quota", ignoreCase = true) ||
+            reason.contains("rate limit", ignoreCase = true) ||
+            reason.contains("resource_exhausted", ignoreCase = true) ||
+            reason.contains("too many requests", ignoreCase = true)
+
     private fun classifyCloseReason(code: Int, reason: String, modelId: String): String = when {
-        reason.contains("API key", ignoreCase = true) || code == 1008 && reason.contains("key", ignoreCase = true) ->
+        isUnauthorizedReason(code, reason) ->
             "Invalid or unauthorized Gemini API key."
+        isQuotaOrRateLimitMessage(reason) ->
+            "Gemini Live rate limit or quota reached. Please wait a moment and retry."
         isModelUnavailableClose(code, reason) ->
             "Native-audio model '$modelId' unavailable (${reason.ifBlank { "code $code" }})."
         reason.isNotBlank() -> reason
@@ -433,21 +647,15 @@ class GeminiLiveAudioClient(
         return match?.groupValues?.getOrNull(1)?.toIntOrNull()?.coerceIn(8_000, 48_000) ?: 24_000
     }
 
-    private fun encodeBase64(bytes: ByteArray): String = try {
-        Base64.encodeToString(bytes, Base64.NO_WRAP)
-    } catch (_: Throwable) {
-        java.util.Base64.getEncoder().encodeToString(bytes)
-    }
+    private fun encodeBase64(bytes: ByteArray): String =
+        com.example.core.security.NexioBase64.encode(bytes)
 
-    private fun decodeBase64(b64: String): ByteArray? = runCatching {
-        try {
-            Base64.decode(b64, Base64.DEFAULT)
-        } catch (_: Throwable) {
-            java.util.Base64.getDecoder().decode(b64)
-        }
-    }.getOrNull()
+    private fun decodeBase64(b64: String): ByteArray? =
+        com.example.core.security.NexioBase64.decode(b64)
 
-    private class ModelUnavailableException(message: String) : IllegalStateException(message)
+    class ModelUnavailableException(message: String) : IllegalStateException(message)
+    class QuotaOrRateLimitException(message: String) : IllegalStateException(message)
+    class UnauthorizedKeyException(message: String) : IllegalStateException(message)
 
     companion object {
         const val DEFAULT_WS_ENDPOINT =

@@ -17,6 +17,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 data class PendingRuleActionConfirmation(
     val ruleId: String,
@@ -100,6 +102,9 @@ class AutomationRulesEngine(
 
     private var activeRunJob: Job? = null
     private var lastPersistJob: Job? = null
+    private val storeSyncMutex = Mutex()
+    @Volatile
+    private var stateMutationEpoch: Long = 0L
     @Volatile
     private var pauseRequested: Boolean = false
 
@@ -109,16 +114,27 @@ class AutomationRulesEngine(
     init {
         if (queueStore != null) {
             scope.launch {
-                syncFromStore()
+                syncFromStore(overwriteExisting = false)
             }
         }
     }
 
     suspend fun syncFromStore() {
+        syncFromStore(overwriteExisting = true)
+    }
+
+    private suspend fun syncFromStore(overwriteExisting: Boolean) {
         val store = queueStore ?: return
-        val snapshot = store.loadSnapshot()
-        if (snapshot.hasSavedRules) {
-            _state.update { it.copy(rules = snapshot.rules) }
+        storeSyncMutex.withLock {
+            if (!overwriteExisting && stateMutationEpoch > 0L) return@withLock
+            if (overwriteExisting) {
+                lastPersistJob?.join()
+            }
+            val startEpoch = stateMutationEpoch
+            val snapshot = store.loadSnapshot()
+            if (snapshot.hasSavedRules && (overwriteExisting || stateMutationEpoch == startEpoch)) {
+                _state.update { it.copy(rules = snapshot.rules) }
+            }
         }
     }
 
@@ -696,6 +712,7 @@ class AutomationRulesEngine(
     }
 
     private fun persistRules(rules: List<AutomationRule>) {
+        stateMutationEpoch++
         val store = queueStore ?: return
         val previous = lastPersistJob
         lastPersistJob = scope.launch {
